@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- adaptive-icon 仍需 v26 资源限定符，尽管本项目 minSdk 已是 26。 -->
+    <issue id="ObsoleteSdkInt">
+        <ignore path="app/src/main/res/mipmap-anydpi-v26" />
+    </issue>
+    <!-- 为保持与小程序一致的月薪喵素材，仅对此动画资源保留 GIF。 -->
+    <issue id="GifUsage">
+        <ignore path="app/src/main/res/drawable-nodpi/maoxinmiao.gif" />
+    </issue>
+</lint>
