@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release:
-    if: github.event.created && !github.event.deleted
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment: ride-release
@@ -67,8 +67,12 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           apk="BMS-HUD-Ride-${GITHUB_REF_NAME#v}.apk"
           cp "$output/app-release.apk" "$apk"
-          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs.txt"
-          grep -Fxi 'Signer #1 certificate SHA-256 digest: 6a553eb4015fe194b60af9cb7c2c20169241db7436b4c21991fbdfc1ae55c63c' "$RUNNER_TEMP/certs.txt"
+          "$tools/apksigner" verify --verbose --print-certs-pem "$apk" | tee "$RUNNER_TEMP/certs.txt"
+          fingerprint=$(openssl x509 -in "$RUNNER_TEMP/certs.txt" -outform DER | sha256sum | cut -d ' ' -f 1)
+          if [[ "$fingerprint" != 6a553eb4015fe194b60af9cb7c2c20169241db7436b4c21991fbdfc1ae55c63c ]]; then
+            echo "::error::签名证书与已发布的骑行版不一致，实际指纹为 $fingerprint"
+            exit 1
+          fi
           sha256sum "$apk" > "$apk.sha256"
           echo "APK=$apk" >> "$GITHUB_ENV"
 
