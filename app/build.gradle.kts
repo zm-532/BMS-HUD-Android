@@ -48,10 +48,10 @@ android {
         applicationId = "com.bmshud.ride"
         minSdk = 26
         targetSdk = 35
-        versionCode = 122
-        versionName = "1.2.0"
+        versionCode = 123
+        versionName = "1.2.1"
         resValue("string", "app_version", versionName!!)
-        resValue("string", "app_build_id", "122-ride")
+        resValue("string", "app_build_id", "123-ride")
 
         // 地图 Key 仅从本地密钥文件注入，避免写入业务源码。
         val offline = providers.gradleProperty("rideWithoutMaps").isPresent

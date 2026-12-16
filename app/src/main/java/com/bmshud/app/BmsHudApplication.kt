@@ -7,6 +7,7 @@ import com.bmshud.app.data.WallpaperStore
 import com.bmshud.app.diagnostics.CrashRecorder
 import com.bmshud.app.runtime.BmsRuntime
 import com.bmshud.app.model.AppSettings
+import com.bmshud.app.model.LastBatteryCapacity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -24,9 +25,39 @@ class BmsHudApplication : Application() {
 
     @Synchronized
     fun changeSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(runtime.state.value.settings)
+        val state = runtime.state.value
+        val previous = state.settings.lastDeviceAddress
+        val updated = transform(state.settings)
+        val changed = !previous.equals(updated.lastDeviceAddress, ignoreCase = true)
+        if (changed && previous.isNotBlank()) {
+            preferences.saveBatteryCapacity(previous, state.lastBatteryCapacity.takeIf { updated.lastDeviceAddress.isNotBlank() })
+        }
         preferences.save(updated)
-        runtime.setSettings(updated)
+        runtime.setSettings(updated, if (changed) preferences.loadBatteryCapacity(updated.lastDeviceAddress) else state.lastBatteryCapacity)
+    }
+
+    private var lastCapacityWriteAt = 0L
+
+    @Synchronized
+    fun rememberCapacity(address: String, reading: LastBatteryCapacity) {
+        val state = runtime.state.value
+        if (address.isBlank() || !address.equals(state.settings.lastDeviceAddress, ignoreCase = true)) return
+        runtime.setLastBatteryCapacity(reading)
+        // 同一连接中限制写盘频率，断开时再保存最后一帧。
+        if (state.lastBatteryCapacity == null || reading.receivedAt - lastCapacityWriteAt !in 0L until 30_000L) {
+            preferences.saveBatteryCapacity(address, reading)
+            lastCapacityWriteAt = reading.receivedAt
+        }
+    }
+
+    @Synchronized
+    fun flushCapacity() {
+        val state = runtime.state.value
+        val address = state.settings.lastDeviceAddress
+        if (address.isNotBlank() && state.lastBatteryCapacity != null && lastCapacityWriteAt != 0L) {
+            preferences.saveBatteryCapacity(address, state.lastBatteryCapacity)
+        }
+        lastCapacityWriteAt = 0L
     }
 
     override fun onCreate() {
@@ -43,7 +74,8 @@ class BmsHudApplication : Application() {
         if (migratedWallpaperUri != savedSettings.wallpaperUri) {
             preferences.saveWallpaperUri(migratedWallpaperUri)
         }
-        runtime = BmsRuntime(savedSettings.copy(wallpaperUri = migratedWallpaperUri))
+        runtime = BmsRuntime(savedSettings.copy(wallpaperUri = migratedWallpaperUri),
+            preferences.loadBatteryCapacity(savedSettings.lastDeviceAddress))
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
                 synchronized(historyStore) {

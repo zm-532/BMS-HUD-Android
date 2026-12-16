@@ -92,6 +92,7 @@ internal class MtxnyProtocol {
             capacityAh = capacity,
             soc = soc,
             remainingAh = if (capacity != null && soc != null) capacity * soc / 100 else null,
+            remainingFromSoc = capacity != null && soc != null,
         )
     }
 

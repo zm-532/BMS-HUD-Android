@@ -197,7 +197,10 @@ data class RangeEstimateState(
     val updatedAt: Long = 0,
 )
 
+data class LastBatteryCapacity(val ah: Double, val receivedAt: Long, val estimated: Boolean)
+
 data class AppRuntimeState(
+    val lastBatteryCapacity: LastBatteryCapacity? = null,
     val connection: ConnectionStatus = ConnectionStatus(),
     val devices: List<ScannedDevice> = emptyList(),
     val metrics: BmsMetrics = BmsMetrics(),

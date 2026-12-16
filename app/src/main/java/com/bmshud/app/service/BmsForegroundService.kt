@@ -48,6 +48,7 @@ import com.bmshud.app.model.AntBleChannel
 import com.bmshud.app.model.antChannelForDevice
 import com.bmshud.app.model.BleDiagnosticsState
 import com.bmshud.app.model.BmsMetrics
+import com.bmshud.app.model.CapacityReading
 import com.bmshud.app.model.BmsProfile
 import com.bmshud.app.model.ConnectionPhase
 import com.bmshud.app.model.ConnectionStatus
@@ -72,6 +73,7 @@ import com.bmshud.app.protocol.ProtocolNotificationBatch
 import com.bmshud.app.protocol.buildDalyInitializationCommands
 import com.bmshud.app.protocol.pollIntervalMs
 import com.bmshud.app.ride.RideManager
+import com.bmshud.app.ride.RideBatterySamples
 import com.bmshud.app.ride.RideTrackRecorder
 import com.bmshud.app.ride.RideUpdateInput
 import com.bmshud.app.ride.SpeedSessionManager
@@ -138,7 +140,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
     private var window: Job? = null
     private var nextScanAt = 0L
     private var lastSnapshotAt = 0L
-    private var lastPowerSampleAt = 0L
+    private var rideSamples = RideBatterySamples()
     private var blockedReason: String? = null
     private var sensorsStarted = false
     private lateinit var previousSettings: AppSettings
@@ -348,6 +350,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     override fun onDestroy() {
         stopping = true
+        applicationState.flushCapacity()
         window?.cancel()
         resetRangeEstimate()
         protocolJob?.cancel()
@@ -443,6 +446,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             settings.profile, activeDeviceName, activeLanbaoMatchCode,
             antV2Only = settings.profile == BmsProfile.ANT && activeAntBleChannel != AntBleChannel.DEFAULT,
         )
+        resetRideSamples()
         currentMetrics = BmsMetrics()
         if (!isReconnect) applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = currentGps.speedKmh))
         channelReadyAt = 0
@@ -679,6 +683,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         channelReadyAt = 0L
         lastNotificationAt = 0L
         lastTelemetryAt = 0L
+        resetRideSamples()
         protocolEngine.reset()
         currentMetrics = BmsMetrics()
         applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = currentGps.speedKmh))
@@ -741,6 +746,12 @@ class BmsForegroundService : Service(), BleClient.Listener {
         if (links.getValue(role).waiting) window?.cancel()
     }
 
+    private fun resetRideSamples() {
+        applicationState.flushCapacity()
+        rideSamples = RideBatterySamples()
+        rideManager.interruptPower()
+    }
+
     private fun closeLink(role: DeviceRole) {
         if (role == BATTERY) {
             batteryEventGeneration++
@@ -751,7 +762,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             scanTimeoutJob?.cancel()
             channelReadyAt = 0
             lastTelemetryAt = 0
-            rideManager.interruptPower()
+            resetRideSamples()
             resetRangeEstimate()
             bleClient.close()
         } else {
@@ -1009,8 +1020,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         val selected = resolvedVehicleSpeed(now)?.speedKmh
         publishSelectedSpeed(now, selected ?: 0.0)
         val online = channelConnected && telemetryFresh && now - lastTelemetryAt <= 5_000L
-        val metricsFresh = online && now - lastPowerSampleAt in 0..GPS_FRESH_MS &&
-            currentMetrics.voltageV != null && currentMetrics.currentA != null
+        val metricsFresh = online && rideSamples.powerFresh(now)
         val rangeDistance = pendingRangeDistanceMeters.takeIf { hasPendingRangeDistance }
         pendingRangeDistanceMeters = 0.0
         hasPendingRangeDistance = false
@@ -1047,6 +1057,9 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 gpsAvailable = gpsFresh,
                 accelerationAvailable = acceleration != null,
                 bmsMetricsAvailable = metricsFresh,
+                capacity = if (channelConnected) rideSamples.capacityAt(now) else CapacityReading(),
+                capacityJump = rideSamples.takeJump(),
+                batteryAddress = activeDeviceAddress.takeIf { channelConnected },
                 online = online || controllerLive,
                 startRecognitionEnabled = online || controllerLive,
             ),
@@ -1164,7 +1177,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         currentGps = currentGps.copy(speedKmh = displaySpeedKmh)
         applicationState.runtime.setGps(currentGps)
         applicationState.runtime.setMetrics(applicationState.runtime.state.value.metrics.copy(speedKmh = displaySpeedKmh))
-        val power = if (lastTelemetryAt == 0L || System.currentTimeMillis() - lastPowerSampleAt > GPS_FRESH_MS) 0.0 else currentMetrics.powerW ?: currentMetrics.voltageV?.let { voltage ->
+        val power = if (lastTelemetryAt == 0L || !rideSamples.powerFresh(System.currentTimeMillis())) 0.0 else currentMetrics.powerW ?: currentMetrics.voltageV?.let { voltage ->
             currentMetrics.currentA?.let { current -> voltage * current }
         } ?: 0.0
         val speedSnapshot = if (filtered.distanceMeters != null || fallbackSpeedAccepted) {
@@ -1743,10 +1756,10 @@ class BmsForegroundService : Service(), BleClient.Listener {
             return
         }
         if (!hasMetrics(parsed.metrics)) return
+        rideSamples.receive(parsed.metrics, receivedAt)
         currentMetrics = currentMetrics.merge(parsed.metrics).copy(speedKmh = currentGps.speedKmh)
         applicationState.runtime.setMetrics(currentMetrics)
         if (hasTelemetry(parsed.metrics)) {
-            if (parsed.metrics.currentA != null) lastPowerSampleAt = receivedAt
             confirmBinding(BATTERY, activeDeviceAddress, activeDeviceName)
             if (protocolEngine.profile == BmsProfile.LANBAO) updateDiagnostics { it.copy(lastError = "") }
             lastTelemetryAt = receivedAt
@@ -1757,6 +1770,11 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 setConnection(ConnectionPhase.CONNECTED, "数据正常", true, receivedAt)
             }
             updateNotification("${activeDeviceName.ifBlank { "BMS" }} · 数据正常")
+        }
+        rideSamples.latest?.let { reading ->
+            if (reading != applicationState.runtime.state.value.lastBatteryCapacity) {
+                applicationState.rememberCapacity(activeDeviceAddress, reading)
+            }
         }
     }
 
@@ -1972,7 +1990,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             channelReadyAt = 0
             resetRangeEstimate()
             lastTelemetryAt = 0
-            rideManager.interruptPower()
+            resetRideSamples()
             if (userRequestedDisconnect) {
                 setConnection(ConnectionPhase.IDLE, "已断开", false)
             } else {

@@ -1,5 +1,8 @@
 package com.bmshud.app.ride
 
+import com.bmshud.app.model.CapacityReading
+import com.bmshud.app.model.RideCapacity
+import com.bmshud.app.model.RideEnergy
 import com.bmshud.app.model.RideRecord
 import com.bmshud.app.model.RideSnapshot
 import com.bmshud.app.model.RideTelemetryPoint
@@ -25,6 +28,9 @@ data class RideUpdateInput(
     val bmsMetricsAvailable: Boolean? = null,
     val online: Boolean? = null,
     val startRecognitionEnabled: Boolean? = null,
+    val capacity: CapacityReading = CapacityReading(),
+    val capacityJump: Boolean = false,
+    val batteryAddress: String? = null,
 )
 
 /**
@@ -49,6 +55,9 @@ class RideManager(
     private var powerSampleSum = 0.0
     private var powerSampleCount = 0L
     private var previousPowerValid = false
+    private var powerSession = 0L
+    private var previousSession = 0L
+    private var rideBattery: String? = null
     private var previousSpeedValid = false
     private val startEvidenceSamples = mutableListOf<Sample>()
     private val checkpoints = mutableListOf<Checkpoint>()
@@ -61,11 +70,11 @@ class RideManager(
     fun current(): RideSnapshot = snapshot.copy()
 
     fun interruptPower() {
-        previousPowerValid = false
+        powerSession++
     }
 
     fun finish(): RideSnapshot {
-        if (snapshot.isRiding) finishRide(lastActiveAt ?: snapshot.lastUpdatedAt, snapshot.lastUpdatedAt)
+        if (snapshot.isRiding) finishRide(lastActiveAt ?: snapshot.lastUpdatedAt, snapshot.lastUpdatedAt, automatic = false)
         return current()
     }
 
@@ -109,11 +118,15 @@ class RideManager(
             gpsSpeedKmh = input.gpsSpeedKmh?.coerceAtLeast(0.0) ?: latest.gpsSpeedKmh,
             gpsDistance30sMeters = input.gpsDistance30sMeters?.coerceAtLeast(0.0) ?: latest.gpsDistance30sMeters,
             accelerationStdDev = input.accelerationStdDev?.coerceAtLeast(0.0) ?: latest.accelerationStdDev,
-            voltageV = input.voltageV?.coerceAtLeast(0.0) ?: latest.voltageV,
-            currentA = input.currentA ?: latest.currentA,
+            voltageV = input.voltageV ?: 0.0,
+            currentA = input.currentA ?: 0.0,
+            capacity = input.capacity,
+            capacityJump = latest.capacityJump || input.capacityJump,
+            batteryAddress = input.batteryAddress,
             gpsAvailable = input.gpsAvailable ?: (latest.gpsAvailable || input.gpsSpeedKmh != null || input.gpsDistance30sMeters != null),
             accelerationAvailable = input.accelerationAvailable ?: (latest.accelerationAvailable || input.accelerationStdDev != null),
-            bmsMetricsAvailable = input.bmsMetricsAvailable ?: (latest.bmsMetricsAvailable || input.voltageV != null || input.currentA != null),
+            bmsMetricsAvailable = input.bmsMetricsAvailable != false && input.voltageV != null &&
+                input.voltageV.isFinite() && input.voltageV > 0 && input.currentA?.isFinite() == true,
             online = input.online ?: latest.online,
             startRecognitionEnabled = input.startRecognitionEnabled ?: latest.startRecognitionEnabled,
         )
@@ -139,6 +152,10 @@ class RideManager(
         accelerationStdDev = latest.accelerationStdDev,
         voltageV = latest.voltageV,
         currentA = latest.currentA,
+        capacity = latest.capacity,
+        capacityJump = latest.capacityJump,
+        batteryAddress = latest.batteryAddress,
+        powerSession = powerSession,
         gpsAvailable = latest.gpsAvailable,
         accelerationAvailable = latest.accelerationAvailable,
         bmsMetricsAvailable = latest.bmsMetricsAvailable,
@@ -154,6 +171,7 @@ class RideManager(
     }
 
     private fun detectStart(timestamp: Long, sample: Sample) {
+        latest = latest.copy(capacityJump = false)
         val evidenceSample = sample.copy(startEvidence = hasStartEvidence(sample))
         startEvidenceSamples += evidenceSample
         startEvidenceSamples.removeAll { it.timestamp < timestamp - startHoldMs }
@@ -174,11 +192,14 @@ class RideManager(
             maxSpeedKmh = first.speedKmh.coerceAtLeast(0.0),
             maxPowerW = firstPower.coerceAtLeast(0.0),
             averagePowerW = firstPower,
+            capacity = RideCapacity(first.capacity, first.capacity, suspectedJump = first.capacityJump),
             lastUpdatedAt = startTimestamp,
         )
         powerSampleSum = firstPower
         powerSampleCount = if (first.bmsMetricsAvailable) 1 else 0
         previousPowerValid = first.bmsMetricsAvailable
+        previousSession = first.powerSession
+        rideBattery = first.batteryAddress
         previousSpeedValid = first.speedAvailable
         lastSampleAt = startTimestamp
         lastActiveAt = startTimestamp.takeIf { isMovementActive(first) }
@@ -206,12 +227,21 @@ class RideManager(
         val speed = sample.speedKmh.coerceAtLeast(0.0)
         val continuous = deltaMs <= sampleIntervalMs * 3
         val deltaHours = if (continuous) deltaMs / 3_600_000.0 else 0.0
-        val integratePower = previousPowerValid && sample.bmsMetricsAvailable && continuous
+        val integratePower = previousPowerValid && sample.bmsMetricsAvailable && continuous && previousSession == sample.powerSession
+        val capacity = requireNotNull(snapshot.capacity)
+        if (rideBattery == null) rideBattery = sample.batteryAddress
+        val changed = sample.batteryAddress != null && rideBattery != sample.batteryAddress
+        latest = latest.copy(capacityJump = false)
         val power = power(sample)
         val elapsedSamples = floor(deltaMs.toDouble() / sampleIntervalMs).toLong()
         var next = snapshot.copy(
             distanceKm = snapshot.distanceKm + if (previousSpeedValid && sample.speedAvailable) speed * deltaHours else 0.0,
             energyIncomplete = snapshot.energyIncomplete || !integratePower,
+            capacity = capacity.copy(
+                end = sample.capacity,
+                suspectedJump = capacity.suspectedJump || sample.capacityJump,
+                batteryChanged = capacity.batteryChanged || changed,
+            ),
             maxSpeedKmh = max(snapshot.maxSpeedKmh, speed),
             maxPowerW = max(snapshot.maxPowerW, power),
         )
@@ -220,8 +250,12 @@ class RideManager(
             powerSampleCount += elapsedSamples
             next = next.copy(averagePowerW = powerSampleSum / powerSampleCount)
         }
-        if (integratePower && power > 0) next = next.copy(consumedWh = next.consumedWh + power * deltaHours)
+        if (integratePower) {
+            val energy = next.energy ?: RideEnergy()
+            next = next.copy(energy = energy.integrate(sample.voltageV, sample.currentA, deltaHours))
+        }
         previousPowerValid = sample.bmsMetricsAvailable
+        previousSession = sample.powerSession
         previousSpeedValid = sample.speedAvailable
         val duration = max(0, timestamp - start)
         val hours = duration / 3_600_000.0
@@ -286,11 +320,12 @@ class RideManager(
         return true
     }
 
-    private fun finishRide(endTimestamp: Long, confirmationTimestamp: Long) {
+    private fun finishRide(endTimestamp: Long, confirmationTimestamp: Long, automatic: Boolean = true) {
         val start = snapshot.rideStartTime ?: return
         if (!snapshot.isRiding) return
         val confirmedAt = max(start, confirmationTimestamp)
         val requestedEnd = max(start, min(confirmedAt, endTimestamp))
+        val confirmation = latest.capacity.takeIf { automatic && latest.batteryAddress == rideBattery }
         if (lastSampleAt != null && requestedEnd < lastSampleAt!!) restoreAt(requestedEnd)
         else updateStatistics(requestedEnd, true, captureSample(requestedEnd))
         val duration = max(0, requestedEnd - start)
@@ -298,6 +333,7 @@ class RideManager(
         snapshot = snapshot.copy(
             isRiding = false,
             rideEndTime = requestedEnd,
+            capacity = snapshot.capacity?.copy(confirmation = confirmation),
             ridingDurationMs = duration,
             averageSpeedKmh = if (hours > 0) snapshot.distanceKm / hours else 0.0,
             lastUpdatedAt = requestedEnd,
@@ -325,7 +361,9 @@ class RideManager(
         averageSpeedKmh = roundTo(ride.averageSpeedKmh, 2),
         maxPowerW = roundTo(ride.maxPowerW, 2),
         averagePowerW = roundTo(ride.averagePowerW, 2),
-        consumedWh = roundTo(ride.consumedWh, 3),
+        consumedWh = ride.consumedWh,
+        energy = ride.energy,
+        capacity = ride.capacity,
         energyIncomplete = ride.energyIncomplete,
         track = track,
         telemetry = compactTelemetry(telemetrySamples.filter { it.timestamp <= ride.lastUpdatedAt }, MAX_STORED_TELEMETRY_POINTS),
@@ -372,6 +410,9 @@ class RideManager(
     }
 
     private data class LatestInput(
+        val capacity: CapacityReading = CapacityReading(),
+        val capacityJump: Boolean = false,
+        val batteryAddress: String? = null,
         val speedAvailable: Boolean = false,
         val controllerMoving: Boolean = false,
         val speedKmh: Double = 0.0,
@@ -388,6 +429,10 @@ class RideManager(
     )
 
     private data class Sample(
+        val capacity: CapacityReading,
+        val capacityJump: Boolean,
+        val batteryAddress: String?,
+        val powerSession: Long,
         val speedAvailable: Boolean,
         val controllerMoving: Boolean,
         val timestamp: Long,

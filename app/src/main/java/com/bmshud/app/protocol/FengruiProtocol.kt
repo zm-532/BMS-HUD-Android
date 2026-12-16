@@ -35,6 +35,7 @@ internal object FengruiProtocol {
             seriesCount = series.takeIf { it in 1..64 },
             capacityAh = capacity.takeIf { it in 0.0..5000.0 },
             remainingAh = (capacity * soc / 100.0).takeIf { capacity in 0.0..5000.0 },
+            remainingFromSoc = true,
             cycleCount = u(7),
         )
     }

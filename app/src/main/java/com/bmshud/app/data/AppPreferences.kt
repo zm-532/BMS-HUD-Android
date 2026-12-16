@@ -7,10 +7,28 @@ import com.bmshud.app.model.AntBleChannel
 import com.bmshud.app.model.BmsProfile
 import com.bmshud.app.model.ControllerProfile
 import com.bmshud.app.model.DEFAULT_DASHBOARD_METRIC_KEYS
+import com.bmshud.app.model.LastBatteryCapacity
 import org.json.JSONObject
 
 class AppPreferences(context: Context) {
     private val preferences = context.getSharedPreferences("bms_hud_settings", Context.MODE_PRIVATE)
+    private val batteryReadings = context.getSharedPreferences("battery_readings", Context.MODE_PRIVATE)
+
+    fun loadBatteryCapacity(address: String): LastBatteryCapacity? {
+        val raw = batteryReadings.getString(address.uppercase(), null) ?: return null
+        return runCatching {
+            val json = JSONObject(raw)
+            LastBatteryCapacity(json.getDouble("ah"), json.getLong("receivedAt"), json.getBoolean("estimated"))
+                .takeIf { it.ah.isFinite() && it.ah >= 0 && it.receivedAt > 0 }
+        }.getOrNull()
+    }
+
+    fun saveBatteryCapacity(address: String, reading: LastBatteryCapacity?) {
+        val json = reading?.let {
+            JSONObject().put("ah", it.ah).put("receivedAt", it.receivedAt).put("estimated", it.estimated).toString()
+        }
+        batteryReadings.edit().putString(address.uppercase(), json).apply()
+    }
 
     fun load(): AppSettings = AppSettings(
         profile = BmsProfile.fromKey(stringPreference(KEY_PROFILE, BmsProfile.ANT.key)),

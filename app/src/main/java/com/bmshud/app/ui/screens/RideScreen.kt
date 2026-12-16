@@ -48,13 +48,18 @@ fun RideScreen(
     modifier: Modifier = Modifier,
 ) {
     val ride = state.ride
+    val energy = ride.energy
+    val incomplete = if (ride.energyIncomplete) "·缺失" else ""
     val metrics = listOf(
         MetricItem("骑行里程", formatValue(ride.distanceKm, 2), "km"),
+        MetricItem("净消耗$incomplete", formatValue(energy?.netAh, 3), "Ah"),
+        MetricItem("BMS 差值", formatValue(ride.capacity?.netAh, 3), "Ah"),
         MetricItem("最高速度", formatValue(ride.maxSpeedKmh, 1), "km/h"),
         MetricItem("平均速度", formatValue(ride.averageSpeedKmh, 1), "km/h"),
+        MetricItem("净电量$incomplete", formatValue(energy?.netWh, 2), "Wh"),
         MetricItem("最大功率", formatValue(ride.maxPowerW, 0), "W"),
         MetricItem("平均功率", formatValue(ride.averagePowerW, 0), "W"),
-        MetricItem(if (ride.energyIncomplete) "耗电（有缺失）" else "消耗电量", formatValue(ride.consumedWh, 2), "Wh"),
+        MetricItem("放电量$incomplete", formatValue(energy?.dischargedWh, 2), "Wh"),
     )
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val pageScrollState = rememberScrollState()
@@ -171,8 +176,7 @@ fun RideScreen(
                 portrait = !landscape,
                 userScrollEnabled = !landscape,
                 modifier = if (landscape) {
-                    // 两行 84dp 卡片、12dp 间距及 7dp 底部留白，形成自然内容高度。
-                    Modifier.fillMaxWidth().height(187.dp)
+                    Modifier.fillMaxWidth().height(283.dp)
                 } else {
                     Modifier.fillMaxWidth().weight(1f)
                 },
@@ -191,7 +195,7 @@ private fun RideMetricGrid(
     modifier: Modifier,
 ) {
     BoxWithConstraints(modifier = modifier) {
-        val rows = if (portrait) 3 else 2
+        val rows = if (portrait) 4 else 3
         val gap = if (portrait) 6.dp else 12.dp
         val minimumCardHeight = if (portrait) 66.dp else 84.dp
         val cardHeight = ((maxHeight - gap * (rows - 1) - 7.dp) / rows).coerceAtLeast(minimumCardHeight)
@@ -204,7 +208,7 @@ private fun RideMetricGrid(
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
-            item(span = { GridItemSpan(if (portrait) 3 else 2) }) {
+            item(span = { GridItemSpan(3) }) {
                 RideStatCard(
                     label = "骑行时间",
                     value = duration,
@@ -252,7 +256,7 @@ private fun RideStatCard(
                 Text(
                     value,
                     color = MaterialTheme.colorScheme.primary,
-                    fontSize = if (large) 42.sp else 25.sp,
+                    fontSize = if (large) 42.sp else if (value.length >= 6) 21.sp else 25.sp,
                     lineHeight = if (large) 44.sp else 27.sp,
                     fontWeight = FontWeight.Black,
                     maxLines = 1,
@@ -273,7 +277,7 @@ private fun RideStatCard(
                     Text(
                         value,
                         color = MaterialTheme.colorScheme.primary,
-                        fontSize = if (large) 34.sp else 30.sp,
+                        fontSize = if (large) 34.sp else if (value.length >= 6) 23.sp else 28.sp,
                         lineHeight = if (large) 36.sp else 32.sp,
                         fontWeight = FontWeight.Black,
                         maxLines = 1,

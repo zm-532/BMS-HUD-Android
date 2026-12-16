@@ -8,6 +8,7 @@ import com.bmshud.app.model.ConnectionStatus
 import com.bmshud.app.model.ControllerMetrics
 import com.bmshud.app.model.ControllerBleDiagnosticsState
 import com.bmshud.app.model.GpsState
+import com.bmshud.app.model.LastBatteryCapacity
 import com.bmshud.app.model.RangeEstimateState
 import com.bmshud.app.model.RideRecord
 import com.bmshud.app.model.RideSnapshot
@@ -22,9 +23,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicLong
 
-class BmsRuntime(initialSettings: AppSettings) {
+class BmsRuntime(initialSettings: AppSettings, lastBatteryCapacity: LastBatteryCapacity? = null) {
     private val logIds = AtomicLong(0)
-    private val mutableState = MutableStateFlow(AppRuntimeState(settings = initialSettings))
+    private val mutableState = MutableStateFlow(AppRuntimeState(settings = initialSettings, lastBatteryCapacity = lastBatteryCapacity))
     val state: StateFlow<AppRuntimeState> = mutableState.asStateFlow()
 
     fun loadHistory(rides: List<RideRecord>, speeds: List<SpeedRecord>) = mutableState.update {
@@ -48,7 +49,10 @@ class BmsRuntime(initialSettings: AppSettings) {
     fun setTrack(value: List<TrackPoint>) = mutableState.update { it.copy(activeTrack = value) }
     fun setRideHistory(value: List<RideRecord>) = mutableState.update { it.copy(rideHistory = value) }
     fun setSpeedHistory(value: List<SpeedRecord>) = mutableState.update { it.copy(speedHistory = value) }
-    fun setSettings(value: AppSettings) = mutableState.update { it.copy(settings = value) }
+    fun setSettings(value: AppSettings, capacity: LastBatteryCapacity?) = mutableState.update {
+        it.copy(settings = value, lastBatteryCapacity = capacity)
+    }
+    fun setLastBatteryCapacity(value: LastBatteryCapacity) = mutableState.update { it.copy(lastBatteryCapacity = value) }
     fun setDiagnostics(value: BleDiagnosticsState) = mutableState.update { it.copy(diagnostics = value) }
 
     fun addLog(message: String, timestamp: Long = System.currentTimeMillis()) {

@@ -31,21 +31,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bmshud.app.R
 import com.bmshud.app.model.AppRuntimeState
+import com.bmshud.app.model.ConnectionPhase
+import com.bmshud.app.model.LastBatteryCapacity
 import com.bmshud.app.ui.components.AnimatedPet
 import com.bmshud.app.ui.components.HudGlassSurface
 import com.bmshud.app.ui.components.MetricCard
 import com.bmshud.app.ui.components.MetricItem
 import com.bmshud.app.ui.components.PowerGauge
 import com.bmshud.app.ui.formatValue
+import com.bmshud.app.ui.formatDate
+
+internal fun AppRuntimeState.offlineCapacity(now: Long): LastBatteryCapacity? {
+    val reading = lastBatteryCapacity ?: return null
+    val address = settings.lastDeviceAddress
+    if (address.isBlank() || (connection.deviceAddress.isNotBlank() && !connection.deviceAddress.equals(address, true))) return null
+    val live = serviceRunning && connection.phase == ConnectionPhase.CONNECTED && connection.connected &&
+        metrics.remainingAh != null && now - reading.receivedAt in 0..5_000L
+    return reading.takeUnless { live }
+}
 
 @Composable
 fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifier = Modifier) {
+    val lastCapacity = state.offlineCapacity(System.currentTimeMillis())
     val metrics = if (state.connection.stale) state.metrics.copy(powerW = null, soc = null, capacityAh = null,
         nominalCapacityAh = null, remainingAh = null) else state.metrics
     val settings = state.settings
     val capacity = metrics.nominalCapacityAh ?: metrics.capacityAh
     val remaining = metrics.remainingAh ?: if (capacity != null && metrics.soc != null) capacity * metrics.soc / 100 else null
-    val capacityText = "${formatValue(remaining, 2)} AH / ${formatValue(capacity, 2)} AH"
+    val capacityText = if (lastCapacity != null) state.settings.lastDeviceName.ifBlank { "BMS" }
+        else "${formatValue(remaining, 2)} AH / ${formatValue(capacity, 2)} AH"
     val delta = metrics.deltaV
     val deltaItem = if (settings.deltaUnit == "v") {
         MetricItem("压差", formatValue(delta, 3), "V", Violet, "Δ", R.drawable.metric_delta)
@@ -120,7 +134,8 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
                     modifier = Modifier.weight(metricsWeight).fillMaxHeight(),
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    LandscapeSocStrip(metrics.soc, range, settings.petVisible, height = socHeight)
+                    if (lastCapacity != null) LastCapacityStrip(lastCapacity, socHeight)
+                    else LandscapeSocStrip(metrics.soc, range, settings.petVisible, height = socHeight)
                     MetricGrid(
                         cards = cards,
                         columns = 3,
@@ -216,7 +231,8 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
                     )
                 }
                 Spacer(Modifier.height(gaugeSocGap))
-                PortraitSocStrip(metrics.soc, sharedHeight, settings.petVisible)
+                if (lastCapacity != null) LastCapacityStrip(lastCapacity, sharedHeight)
+                else PortraitSocStrip(metrics.soc, sharedHeight, settings.petVisible)
                 Spacer(Modifier.height(gap))
                 MetricGrid(
                     cards = portraitCards,
@@ -229,6 +245,23 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
                     modifier = Modifier.fillMaxWidth().height(gridHeight),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun LastCapacityStrip(reading: LastBatteryCapacity, height: Dp) {
+    HudGlassSurface(modifier = Modifier.fillMaxWidth().height(height.coerceAtLeast(60.dp)), shape = MaterialTheme.shapes.small) {
+        Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Column {
+                Text(if (reading.estimated) "上次剩余容量 · 估算" else "上次剩余容量", fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp, lineHeight = 18.sp)
+                Text(formatDate(reading.receivedAt), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp, lineHeight = 16.sp)
+            }
+            Text("${formatValue(reading.ah, 3)} Ah", color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Black, fontSize = 21.sp, maxLines = 1)
         }
     }
 }

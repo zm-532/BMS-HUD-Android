@@ -32,6 +32,7 @@ data class BmsMetrics(
     val cycleCount: Int? = null,
     val batteryType: Int? = null,
     val remainingMileageKm: Double? = null,
+    val remainingFromSoc: Boolean = false,
 )
 
 fun BmsMetrics.merge(incoming: BmsMetrics): BmsMetrics {
@@ -54,6 +55,7 @@ fun BmsMetrics.merge(incoming: BmsMetrics): BmsMetrics {
         powerW = derivedPower,
         soc = incoming.soc ?: soc,
         remainingAh = incoming.remainingAh ?: remainingAh,
+        remainingFromSoc = if (incoming.remainingAh != null) incoming.remainingFromSoc else remainingFromSoc,
         capacityAh = incoming.capacityAh ?: capacityAh,
         nominalCapacityAh = incoming.nominalCapacityAh ?: nominalCapacityAh,
         deltaV = if (derivedHigh != null && derivedLow != null) derivedHigh - derivedLow else incoming.deltaV ?: deltaV,

@@ -37,7 +37,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bmshud.app.model.CapacityReading
+import com.bmshud.app.model.CapacityStatus
 import com.bmshud.app.model.RideRecord
+import com.bmshud.app.model.capacityDeviation
 import com.bmshud.app.model.SpeedRecord
 import com.bmshud.app.ui.components.HudGlassSurface
 import com.bmshud.app.ui.components.MetricItem
@@ -160,9 +163,7 @@ private fun RideHistoryCard(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                if (record.track.size >= 2) {
-                    SmallActionPill("查看轨迹", 72.dp, onOpenTrack)
-                }
+                SmallActionPill(if (record.track.size >= 2) "轨迹与详情" else "查看详情", 72.dp, onOpenTrack)
                 SmallActionPill("数据曲线", 68.dp, onOpenTelemetry)
                 SmallActionPill("删除", 50.dp, onDelete, destructive = true)
             }
@@ -172,7 +173,7 @@ private fun RideHistoryCard(
             )
             HistoryMetrics(
                 metrics = rideMetrics(record),
-                columns = if (landscape) 6 else 2,
+                columns = if (landscape) 4 else 2,
                 modifier = Modifier.padding(top = 9.dp),
             )
         }
@@ -189,13 +190,13 @@ fun RideDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        HistoryHeader("历史轨迹", onBack)
+        HistoryHeader("骑行详情", onBack)
         LazyColumn(
             modifier = Modifier.fillMaxSize().widthIn(max = 960.dp),
             contentPadding = PaddingValues(horizontal = if (landscape) 16.dp else 10.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item {
+            if (record.track.size >= 2) item {
                 // 竖屏地图按内容区高度自适应，接近小程序的视觉比例；横屏保持原布局。
                 val mapModifier = if (landscape) {
                     Modifier.fillMaxWidth().height(190.dp)
@@ -240,13 +241,16 @@ fun RideDetailScreen(
                     shape = MaterialTheme.shapes.small,
                 ) {
                     HistoryMetrics(
-                        metrics = rideMetrics(record),
-                        columns = if (landscape) 6 else 2,
+                        metrics = rideMetrics(record).take(6),
+                        columns = if (landscape) 3 else 2,
                         italicValues = true,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
                     )
                 }
             }
+            item { EnergyDetails(record, landscape) }
+            item { CapacityDetails(record, landscape) }
+            item { EfficiencyDetails(record, landscape) }
         }
     }
 }
@@ -343,8 +347,111 @@ private fun rideMetrics(record: RideRecord): List<MetricItem> = listOf(
     MetricItem("平均速度", formatValue(record.averageSpeedKmh, 1), "km/h"),
     MetricItem("最大功率", formatValue(record.maxPowerW, 0), "W"),
     MetricItem("平均功率", formatValue(record.averagePowerW, 0), "W"),
-    MetricItem(if (record.energyIncomplete) "耗电（有缺失）" else "消耗电量", formatValue(record.consumedWh, 2), "Wh"),
+    metric("放电电量${record.qualityLabel()}", record.dischargeWh(), "Wh", 2),
+    metric("积分净消耗${record.qualityLabel()}", record.energy?.netAh, "Ah", 3),
+    metric(if (record.capacity?.suspectedJump == true) "BMS 差值·异常" else "BMS 容量差值", record.capacity?.netAh, "Ah", 3),
 )
+
+private fun RideRecord.dischargeWh() = consumedWh.takeUnless { energy == null && energyIncomplete && it == 0.0 }
+
+private fun RideRecord.qualityLabel() = when {
+    energyIncomplete -> "·缺失"
+    energy?.estimated == true -> "·估算"
+    energy?.reconstructed == true -> "·补算"
+    else -> ""
+}
+
+private fun metric(label: String, value: Double?, unit: String, digits: Int): MetricItem =
+    if (value == null || !value.isFinite()) MetricItem(label, "暂无数据", "")
+    else MetricItem(label, formatValue(value, digits), unit)
+
+@Composable
+private fun EnergyDetails(record: RideRecord, landscape: Boolean) {
+    val energy = record.energy
+    val notes = buildList {
+        when {
+            energy?.estimated == true -> add("曲线可能经过压缩，补算值为估算。")
+            energy?.reconstructed == true -> add("已按历史电流曲线补算容量和回收电量。")
+            energy == null -> add("有效采样不足，无法计算安时。")
+        }
+        if (record.energyIncomplete) add("积分数据有缺失，仅统计有效时段。")
+        if (energy != null) add("回收统计包含骑行期间所有负电流。")
+    }
+    MetricSection("电流积分", listOf(
+        metric("放电容量", energy?.dischargedAh, "Ah", 3),
+        metric("放电电量", record.dischargeWh(), "Wh", 2),
+        metric("回收容量", energy?.recoveredAh, "Ah", 3),
+        metric("回收电量", energy?.recoveredWh, "Wh", 2),
+        metric("净消耗容量", energy?.netAh, "Ah", 3),
+        metric("净消耗电量", energy?.netWh, "Wh", 2),
+    ), if (landscape) 6 else 2, notes.joinToString(""))
+}
+
+private fun readingMetric(label: String, reading: CapacityReading?): MetricItem {
+    val suffix = when (reading?.status) {
+        CapacityStatus.INVALID -> "·异常"
+        CapacityStatus.STALE -> "·过期"
+        else -> ""
+    }
+    return metric(label + suffix, reading?.validAh, "Ah", 3)
+}
+
+@Composable
+private fun CapacityDetails(record: RideRecord, landscape: Boolean) {
+    val capacity = record.capacity
+    val deviation = record.capacityDeviation()
+    val note = when {
+        capacity == null -> "此记录没有保存 BMS 剩余容量。"
+        capacity.batteryChanged -> "骑行中更换了电池设备，首尾容量无法比较。"
+        capacity.suspectedJump -> "剩余容量疑似跳变，请核对原始读数。"
+        capacity.start.status == CapacityStatus.SOC_ONLY || capacity.end.status == CapacityStatus.SOC_ONLY ->
+            "仅有 SOC 换算值，缺少 BMS 直接上报的剩余容量。"
+        capacity.netAh == null -> "首尾容量读数缺失或失效。"
+        deviation == null -> "积分数据不足，保留 BMS 差值供参考。"
+        deviation.relativePercent == null -> "积分净消耗接近零，省略相对偏差。"
+        else -> "相对偏差按积分净消耗的绝对值计算。"
+    }
+    MetricSection("容量对比", listOf(
+        readingMetric("出发剩余", capacity?.start),
+        readingMetric("结束剩余", capacity?.end),
+        readingMetric("停车确认剩余", capacity?.confirmation),
+        metric("BMS 容量差值", capacity?.netAh, "Ah", 3),
+        metric("积分净消耗${record.qualityLabel()}", record.energy?.netAh, "Ah", 3),
+        metric("绝对偏差", deviation?.absoluteAh, "Ah", 3),
+        metric("相对偏差", deviation?.relativePercent, "%", 2),
+    ), if (landscape) 4 else 2, note)
+}
+
+@Composable
+private fun EfficiencyDetails(record: RideRecord, landscape: Boolean) {
+    val energy = record.energy?.takeUnless { record.energyIncomplete }
+    val distance = record.distanceKm.takeIf { it > 0 }
+    val positiveAh = energy?.netAh?.takeIf { it >= 0.0005 }
+    val note = when {
+        record.energyIncomplete -> "积分数据有缺失，无法计算全程能耗。"
+        energy?.estimated == true -> "按历史曲线估算。"
+        else -> ""
+    }
+    MetricSection("能耗分析", listOf(
+        metric("每公里净电量", distance?.let { energy?.netWh?.div(it) }, "Wh/km", 2),
+        metric("每公里净容量", distance?.let { energy?.netAh?.div(it) }, "Ah/km", 3),
+        metric("每安时里程", positiveAh?.let { distance?.div(it) }, "km/Ah", 2),
+        metric("能量回收率", energy?.recoveryPercent, "%", 2),
+    ), if (landscape) 4 else 2, note)
+}
+
+@Composable
+private fun MetricSection(title: String, metrics: List<MetricItem>, columns: Int, note: String) {
+    HudGlassSurface(shape = MaterialTheme.shapes.small) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, color = MaterialTheme.colorScheme.primary, fontSize = 15.sp, fontWeight = FontWeight.Black)
+            HistoryMetrics(metrics, columns)
+            if (note.isNotEmpty()) Text(note, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp, lineHeight = 17.sp)
+        }
+    }
+}
 
 private fun speedMetrics(record: SpeedRecord): List<MetricItem> = listOf(
     MetricItem("极速", formatValue(record.maxSpeedKmh, 1), "km/h"),

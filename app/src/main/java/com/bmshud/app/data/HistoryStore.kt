@@ -1,6 +1,10 @@
 package com.bmshud.app.data
 
 import android.content.Context
+import com.bmshud.app.model.CapacityReading
+import com.bmshud.app.model.CapacityStatus
+import com.bmshud.app.model.RideCapacity
+import com.bmshud.app.model.RideEnergy
 import com.bmshud.app.model.RideRecord
 import com.bmshud.app.model.RideTelemetryPoint
 import com.bmshud.app.model.SpeedRecord
@@ -138,8 +142,15 @@ class HistoryStore internal constructor(private val directory: File, private val
                 } else {
                     val fillsTrack = current.track.isEmpty() && record.track.isNotEmpty()
                     val fillsTelemetry = current.telemetry.isEmpty() && record.telemetry.isNotEmpty()
-                    if (fillsTrack || fillsTelemetry) {
-                        merged[key] = current.copy(
+                    val fillsEnergy = record.energy != null && (current.energy == null ||
+                        (current.energy.reconstructed && !record.energy.reconstructed))
+                    val fillsCapacity = current.capacity == null && record.capacity != null
+                    if (fillsTrack || fillsTelemetry || fillsEnergy || fillsCapacity) {
+                        val base = if (fillsEnergy) current.copy(
+                            consumedWh = record.consumedWh, energy = record.energy, energyIncomplete = record.energyIncomplete,
+                        ) else current
+                        merged[key] = base.copy(
+                            capacity = current.capacity ?: record.capacity,
                             track = if (fillsTrack) record.track else current.track,
                             telemetry = if (fillsTelemetry) record.telemetry else current.telemetry,
                         )
@@ -202,6 +213,24 @@ class HistoryStore internal constructor(private val directory: File, private val
         put("averagePowerW", record.averagePowerW)
         put("consumedWh", record.consumedWh)
         put("energyIncomplete", record.energyIncomplete)
+        record.energy?.let { energy ->
+            put("energy", JSONObject().apply {
+                put("dischargedAh", energy.dischargedAh)
+                put("recoveredAh", energy.recoveredAh)
+                put("recoveredWh", energy.recoveredWh)
+                put("reconstructed", energy.reconstructed)
+                put("estimated", energy.estimated)
+            })
+        }
+        record.capacity?.let { capacity ->
+            put("capacity", JSONObject().apply {
+                put("start", encodeReading(capacity.start))
+                put("end", encodeReading(capacity.end))
+                capacity.confirmation?.let { put("confirmation", encodeReading(it)) }
+                put("suspectedJump", capacity.suspectedJump)
+                put("batteryChanged", capacity.batteryChanged)
+            })
+        }
         put("track", JSONArray().apply {
             record.track.forEach { point ->
                 put(JSONArray().apply {
@@ -223,6 +252,34 @@ class HistoryStore internal constructor(private val directory: File, private val
                 })
             }
         })
+    }
+
+    private fun encodeReading(reading: CapacityReading) = JSONObject().apply {
+        put("ah", reading.ah)
+        put("receivedAt", reading.receivedAt)
+        put("status", reading.status.name)
+    }
+
+    private fun decodeReading(value: JSONObject): CapacityReading {
+        val status = CapacityStatus.valueOf(value.getString("status"))
+        val reading = CapacityReading(value.optNullableDouble("ah"),
+            if (value.isNull("receivedAt")) null else value.getLong("receivedAt"), status)
+        require(status != CapacityStatus.VALID || (reading.validAh != null && reading.receivedAt != null))
+        return reading
+    }
+
+    private fun decodeEnergy(value: JSONObject, dischargedWh: Double): RideEnergy {
+        val result = RideEnergy(
+            dischargedAh = value.getDouble("dischargedAh"),
+            recoveredAh = value.getDouble("recoveredAh"),
+            dischargedWh = dischargedWh,
+            recoveredWh = value.getDouble("recoveredWh"),
+            reconstructed = value.optBoolean("reconstructed"),
+            estimated = value.optBoolean("estimated"),
+        )
+        require(listOf(result.dischargedAh, result.recoveredAh, result.dischargedWh, result.recoveredWh)
+            .all { it.isFinite() && it >= 0 })
+        return result
     }
 
     private fun decodeRide(value: JSONObject): RideRecord? = runCatching {
@@ -247,7 +304,8 @@ class HistoryStore internal constructor(private val directory: File, private val
             }
         }
         val telemetry = decodeTelemetry(value.opt("telemetry"), value.getLong("startTime"), value.getLong("endTime"))
-        RideRecord(
+        val consumedWh = value.getDouble("consumedWh")
+        val record = RideRecord(
             startTime = value.getLong("startTime"),
             endTime = value.getLong("endTime"),
             ridingDurationMs = value.optLong("ridingDurationMs"),
@@ -256,7 +314,17 @@ class HistoryStore internal constructor(private val directory: File, private val
             averageSpeedKmh = value.optDouble("averageSpeedKmh"),
             maxPowerW = value.optDouble("maxPowerW"),
             averagePowerW = value.optDouble("averagePowerW"),
-            consumedWh = value.optDouble("consumedWh"),
+            consumedWh = consumedWh,
+            energy = value.optJSONObject("energy")?.let { decodeEnergy(it, consumedWh) },
+            capacity = value.optJSONObject("capacity")?.let {
+                RideCapacity(
+                    start = decodeReading(it.getJSONObject("start")),
+                    end = decodeReading(it.getJSONObject("end")),
+                    confirmation = it.optJSONObject("confirmation")?.let(::decodeReading),
+                    suspectedJump = it.optBoolean("suspectedJump"),
+                    batteryChanged = it.optBoolean("batteryChanged"),
+                )
+            },
             energyIncomplete = value.optBoolean("energyIncomplete", false),
             track = track,
             telemetry = telemetry,
@@ -266,7 +334,34 @@ class HistoryStore internal constructor(private val directory: File, private val
                 ride.maxPowerW, ride.consumedWh).all { it.isFinite() })
             require(ride.track.all { it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0 })
         }
+        if (record.energy == null && record.capacity == null) reconstructEnergy(record) else record
     }.getOrNull()
+
+    /** 旧版只存放电 Wh，且达到点数上限时可能已抽样。保留原始 Wh，按旧版右端点规则补算。 */
+    private fun reconstructEnergy(ride: RideRecord): RideRecord {
+        val points = ride.telemetry
+        if (points.size < 2) return ride
+        val compressed = points.size == MAX_TELEMETRY_POINTS
+        val gapLimit = if (compressed && !ride.energyIncomplete) {
+            val intervals = points.zipWithNext { previous, next -> next.timestamp - previous.timestamp }.sorted()
+            maxOf(3000L, intervals[intervals.size / 2] * 2)
+        } else 3000L
+        var incomplete = ride.energyIncomplete || points.first().timestamp != ride.startTime || points.last().timestamp != ride.endTime
+        var totals: RideEnergy? = null
+        for (index in 1 until points.size) {
+            val previous = points[index - 1]
+            val sample = points[index]
+            val elapsed = sample.timestamp - previous.timestamp
+            if (elapsed !in 1..gapLimit || previous.voltageV <= 0 || sample.voltageV <= 0) {
+                incomplete = true
+                continue
+            }
+            totals = (totals ?: RideEnergy()).integrate(sample.voltageV, sample.currentA, elapsed / 3_600_000.0)
+        }
+        return ride.copy(energyIncomplete = incomplete, energy = totals?.copy(
+            dischargedWh = ride.consumedWh, reconstructed = true, estimated = compressed,
+        ))
+    }
 
     private fun encodeSpeed(record: SpeedRecord): JSONObject = JSONObject().apply {
         put("id", record.id)

@@ -162,6 +162,7 @@ internal class BaolianProtocol {
             currentA = current.takeIf(::plausibleCurrent)?.rounded(2),
             soc = soc.takeIf(::plausiblePercent)?.rounded(1),
             remainingAh = if (capacity != null && plausiblePercent(soc)) (capacity * soc / 100).rounded(2) else null,
+            remainingFromSoc = capacity != null && plausiblePercent(soc),
             capacityAh = capacity?.rounded(2),
             cells = cells,
             seriesCount = cellCount.takeIf { it > 0 },
