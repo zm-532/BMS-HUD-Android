@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BMS-HUD</string>
+    <string name="app_name">BMS-HUD 骑行版</string>
     <string name="service_channel_name">骑行与蓝牙连接</string>
     <string name="service_channel_description">保持 BMS 蓝牙、GPS 测速和骑行统计在后台连续运行</string>
 </resources>

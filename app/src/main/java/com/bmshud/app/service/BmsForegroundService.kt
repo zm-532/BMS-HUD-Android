@@ -15,6 +15,16 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
+import com.bmshud.app.connection.ConnectionCoordinator
+import com.bmshud.app.connection.DeviceRole
+import com.bmshud.app.connection.DeviceRole.BATTERY
+import com.bmshud.app.connection.DeviceRole.CONTROLLER
+import com.bmshud.app.connection.SharedBleScanner
+import com.bmshud.app.connection.binding
+import com.bmshud.app.connection.canRestore
+import com.bmshud.app.connection.withBinding
+import com.bmshud.app.ride.ParkingDetector
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -122,9 +132,18 @@ class BmsForegroundService : Service(), BleClient.Listener {
     private var controllerScanTimeoutJob: Job? = null
     private var reconnectJob: Job? = null
     private var controllerReconnectJob: Job? = null
-    private var controllerReconnectScanning = false
-    private var restoreJob: Job? = null
-    private var controllerRestoreJob: Job? = null
+    private val links = DeviceRole.entries.associateWith { ConnectionCoordinator() }
+    private val parking = ParkingDetector()
+    private val scanner by lazy { SharedBleScanner(this) }
+    private var window: Job? = null
+    private var nextScanAt = 0L
+    private var lastSnapshotAt = 0L
+    private var lastPowerSampleAt = 0L
+    private var blockedReason: String? = null
+    private var sensorsStarted = false
+    private lateinit var previousSettings: AppSettings
+    @Volatile private var stopping = false
+    private val settings get() = applicationState.runtime.state.value.settings
     private var connectTimeoutJob: Job? = null
     private var controllerConnectTimeoutJob: Job? = null
     private var devicePublishJob: Job? = null
@@ -148,8 +167,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
     private var lastControllerNotificationAt = 0L
     private var lastControllerTelemetryAt = 0L
     private var currentGps = GpsState()
-    private var reconnectAttempt = 0
-    private var controllerReconnectAttempt = 0
     private var lastProtocolMessage = ""
     private var lastConnectionPublishAt = 0L
     private var lastDevicePublishAt = 0L
@@ -173,43 +190,32 @@ class BmsForegroundService : Service(), BleClient.Listener {
                         controllerDevices.values.sortedByDescending(ScannedDevice::rssi),
                     )
                 }
-                if (controllerReconnectScanning && isControllerReconnectTarget(device)) {
-                    controllerReconnectScanning = false
-                    controllerReconnectJob?.cancel()
-                    controllerBleClient.stopScan()
-                    val addressChanged = !device.address.equals(activeControllerAddress, ignoreCase = true)
-                    activeControllerAddress = device.address
-                    activeControllerName = device.name.ifBlank { activeControllerName }
-                    saveControllerConnectionPreference(resume = true)
-                    applicationState.runtime.addLog(
-                        if (addressChanged) {
-                            "控制器重新出现，蓝牙地址已更新，正在重连"
-                        } else {
-                            "控制器重新出现，正在重连（RSSI ${device.rssi} dBm）"
-                        },
-                    )
-                    controllerReconnectJob = scope.launch {
-                        delay(CONTROLLER_RECONNECT_SETTLE_MS)
-                        controllerReconnectJob = null
-                        connectCurrentController(isReconnect = true)
-                    }
-                }
             }
         }
 
         override fun onConnectionState(message: String, connected: Boolean) {
             scope.launch {
+                if (stopping || !links.getValue(CONTROLLER).busy) return@launch
                 val phase = if (connected) ConnectionPhase.DISCOVERING else ConnectionPhase.CONNECTING
                 setControllerConnection(phase, message, connected)
             }
         }
 
         override fun onChannelReady(channel: GattChannel) {
-            scope.launch { handleControllerChannelReady(channel) }
+            scope.launch {
+                if (controllerBleClient.isCurrentChannel(channel) && links.getValue(CONTROLLER).busy) {
+                    handleControllerChannelReady(channel)
+                }
+            }
         }
 
         override fun onNotification(value: ByteArray) {
-            scope.launch { handleControllerNotification(value) }
+            val generation = controllerBleClient.connectionGeneration
+            scope.launch {
+                if (generation == controllerBleClient.connectionGeneration && controllerChannelReadyAt > 0 && !stopping) {
+                    handleControllerNotification(value)
+                }
+            }
         }
 
         override fun onWrite(success: Boolean, value: ByteArray, message: String) {
@@ -224,11 +230,17 @@ class BmsForegroundService : Service(), BleClient.Listener {
         override fun onGattState(status: Int, newState: Int) = Unit
 
         override fun onDisconnected(status: Int) {
-            scope.launch { handleControllerDisconnected(status) }
+            val generation = controllerBleClient.connectionGeneration
+            scope.launch {
+                if (generation == controllerBleClient.connectionGeneration && links.getValue(CONTROLLER).busy) {
+                    handleControllerDisconnected(status)
+                }
+            }
         }
 
         override fun onError(message: String) {
             scope.launch {
+                if (stopping || controllerUserRequestedDisconnect && status(CONTROLLER).phase != ConnectionPhase.SCANNING) return@launch
                 recordControllerDiagnosticError(message)
                 applicationState.runtime.addLog("控制器：$message")
                 val phase = applicationState.runtime.state.value.controllerConnection.phase
@@ -246,6 +258,12 @@ class BmsForegroundService : Service(), BleClient.Listener {
     override fun onCreate() {
         super.onCreate()
         applicationState = application as BmsHudApplication
+        previousSettings = settings
+        val runtime = applicationState.runtime
+        runtime.setConnection(runtime.state.value.connection.copy(phase = ConnectionPhase.IDLE, connected = false,
+            message = "未连接", reconnectAttempt = 0))
+        runtime.setControllerConnection(runtime.state.value.controllerConnection.copy(phase = ConnectionPhase.IDLE,
+            connected = false, message = "未连接", reconnectAttempt = 0))
         serviceDispatcher = serviceExecutor.asCoroutineDispatcher()
         val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
             reportUnexpectedTaskError(throwable)
@@ -277,36 +295,35 @@ class BmsForegroundService : Service(), BleClient.Listener {
             buildTrack = { snapshot -> trackRecorder.finish(snapshot.rideEndTime ?: snapshot.lastUpdatedAt) },
             onRideEnd = { snapshot, record -> saveRideRecord(record, snapshot.rideEndTime ?: System.currentTimeMillis()) },
         )
-        applicationState.runtime.setServiceRunning(true)
         diagnostics = BleDiagnosticsState(
             profile = applicationState.runtime.state.value.settings.profile,
             startedAt = System.currentTimeMillis(),
         )
         applicationState.runtime.setDiagnostics(diagnostics)
-        startSensors()
-        startTickLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_RESTORE
+        val action = intent?.action ?: return START_NOT_STICKY
         val address = intent?.getStringExtra(EXTRA_ADDRESS).orEmpty()
         val name = intent?.getStringExtra(EXTRA_NAME).orEmpty()
         val index = intent?.getIntExtra(EXTRA_INDEX, -1) ?: -1
         scope.launch {
+            if (stopping) return@launch
             when (action) {
-                ACTION_START, ACTION_RESTORE -> {
-                    ensureLocationStarted()
-                    restoreConnectionIfNeeded()
-                    restoreControllerConnectionIfNeeded()
+                ACTION_START -> {
+                    parking.wake()
+                    if (checkAvailability()) DeviceRole.entries.forEach { restore(it) }
                 }
+                ACTION_RETRY -> restore(BATTERY, manual = true)
+                ACTION_RETRY_CONTROLLER -> restore(CONTROLLER, manual = true)
                 ACTION_START_SCAN -> beginScan()
                 ACTION_STOP_SCAN -> stopScan()
                 ACTION_CONNECT -> connect(address, name)
-                ACTION_DISCONNECT -> disconnectByUser()
+                ACTION_DISCONNECT -> pause(BATTERY)
                 ACTION_START_CONTROLLER_SCAN -> beginControllerScan()
                 ACTION_STOP_CONTROLLER_SCAN -> stopControllerScan()
                 ACTION_CONNECT_CONTROLLER -> connectController(address, name)
-                ACTION_DISCONNECT_CONTROLLER -> disconnectControllerByUser()
+                ACTION_DISCONNECT_CONTROLLER -> pause(CONTROLLER)
                 ACTION_STOP_SERVICE -> stopRuntime()
                 ACTION_SETTINGS_CHANGED -> applySettingsChange()
                 ACTION_TOGGLE_SPEED -> toggleSpeed(name)
@@ -317,15 +334,21 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 ACTION_CLEAR_LOGS -> applicationState.runtime.clearLogs()
                 ACTION_CLEAR_DIAGNOSTICS -> clearDiagnostics()
             }
+            if (!sensorsStarted && !stopping) {
+                sensorsStarted = true
+                applicationState.runtime.setServiceRunning(true)
+                startSensors()
+                startTickLoop()
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        val now = System.currentTimeMillis()
-        rideManager.update(RideUpdateInput(timestamp = now, offlineAt = now, online = false))
+        stopping = true
+        window?.cancel()
         resetRangeEstimate()
         protocolJob?.cancel()
         controllerProtocolJob?.cancel()
@@ -334,8 +357,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         controllerScanTimeoutJob?.cancel()
         reconnectJob?.cancel()
         controllerReconnectJob?.cancel()
-        restoreJob?.cancel()
-        controllerRestoreJob?.cancel()
         connectTimeoutJob?.cancel()
         controllerConnectTimeoutJob?.cancel()
         devicePublishJob?.cancel()
@@ -358,7 +379,10 @@ class BmsForegroundService : Service(), BleClient.Listener {
     }
 
     private fun beginScan() {
-        userRequestedDisconnect = false
+        if (links.getValue(BATTERY).busy || status(BATTERY).phase == ConnectionPhase.SCANNING || !checkAvailability()) return
+        parking.wake()
+        reconnectJob?.cancel()
+        window?.cancel()
         devices.clear()
         lastDevicePublishAt = 0
         devicePublishJob?.cancel()
@@ -390,22 +414,18 @@ class BmsForegroundService : Service(), BleClient.Listener {
             return
         }
         stopScan()
+        if (!checkAvailability() || !links.getValue(BATTERY).begin(manual = true, selected = address)) return
+        parking.wake()
         userRequestedDisconnect = false
-        restoreJob?.cancel()
-        restoreJob = null
         reconnectJob?.cancel()
         val settings = applicationState.runtime.state.value.settings
         if (settings.profile == BmsProfile.ANT) {
-            val next = settings.copy(antBleChannel = settings.antChannelForDevice(address))
-            applicationState.preferences.save(next)
-            applicationState.runtime.setSettings(next)
+            applicationState.changeSettings { it.copy(antBleChannel = it.antChannelForDevice(address)) }
         }
         activeDeviceAddress = address
         activeDeviceName = name.ifBlank { devices[address]?.name ?: "BMS" }
         activeAdvertisement = devices[address]?.advertisement ?: byteArrayOf()
-        reconnectAttempt = 0
         resetDiagnostics(applicationState.runtime.state.value.settings.profile)
-        saveConnectionPreference(resume = true)
         connectCurrentDevice(isReconnect = false)
     }
 
@@ -414,16 +434,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         batteryEventGeneration += 1
         batteryChannelSwitching = false
         pendingAntBleChannel = null
-        if (!bleClient.hasPermissions()) {
-            userRequestedDisconnect = true
-            saveConnectionPreference(resume = false)
-            setError("蓝牙权限已关闭，请打开应用后重新授权")
-            return
-        }
-        if (!bleClient.isBluetoothEnabled()) {
-            setError("系统蓝牙未开启")
-            return
-        }
+        if (!checkAvailability()) return
         val settings = applicationState.runtime.state.value.settings
         activeAntBleChannel = settings.antChannelForDevice(activeDeviceAddress)
         activeLanbaoMatchCode = effectiveLanbaoMatchCode(settings.lanbaoMatchCode)
@@ -433,7 +444,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             antV2Only = settings.profile == BmsProfile.ANT && activeAntBleChannel != AntBleChannel.DEFAULT,
         )
         currentMetrics = BmsMetrics()
-        applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = currentGps.speedKmh))
+        if (!isReconnect) applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = currentGps.speedKmh))
         channelReadyAt = 0
         lastNotificationAt = 0
         lastTelemetryAt = 0
@@ -441,7 +452,8 @@ class BmsForegroundService : Service(), BleClient.Listener {
         lastJbdControl = null
         lastProtocolMessage = ""
         val phase = if (isReconnect) ConnectionPhase.RECONNECTING else ConnectionPhase.CONNECTING
-        setConnection(phase, if (isReconnect) "正在重新连接" else "正在连接", false, lastDataAt = 0)
+        setConnection(phase, if (isReconnect) "正在重新连接" else "正在连接", false,
+            if (isReconnect) applicationState.runtime.state.value.connection.lastDataAt else 0)
         bleClient.connect(activeDeviceAddress, settings.profile, activeAntBleChannel)
         connectTimeoutJob?.cancel()
         connectTimeoutJob = scope.launch {
@@ -450,51 +462,10 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }
     }
 
-    private fun disconnectByUser() {
-        batteryEventGeneration += 1
-        batteryChannelSwitching = false
-        pendingAntBleChannel = null
-        userRequestedDisconnect = true
-        restoreJob?.cancel()
-        restoreJob = null
-        reconnectJob?.cancel()
-        connectTimeoutJob?.cancel()
-        protocolJob?.cancel()
-        saveConnectionPreference(resume = false)
-        resetRangeEstimate()
-        bleClient.disconnect()
-        val now = System.currentTimeMillis()
-        applicationState.runtime.setRide(
-            correctedRideSnapshot(rideManager.update(RideUpdateInput(timestamp = now, offlineAt = now, online = false))),
-        )
-        setConnection(ConnectionPhase.IDLE, "已断开", false)
-        updateNotification("BMS 已断开，GPS 仍在运行")
-    }
-
-    private fun restoreConnectionIfNeeded() {
-        val settings = applicationState.runtime.state.value.settings
-        if (!settings.resumeConnection || settings.lastDeviceAddress.isBlank() || bleClient.isConnected ||
-            reconnectJob?.isActive == true || restoreJob?.isActive == true
-        ) return
-        if (!bleClient.hasPermissions()) {
-            setConnection(ConnectionPhase.IDLE, "请打开应用并允许蓝牙权限", false)
-            return
-        }
-        if (!bleClient.isBluetoothEnabled()) {
-            setConnection(ConnectionPhase.IDLE, "系统蓝牙未开启", false)
-            return
-        }
-        activeDeviceAddress = settings.lastDeviceAddress
-        activeDeviceName = settings.lastDeviceName.ifBlank { "BMS" }
-        userRequestedDisconnect = false
-        restoreJob = scope.launch {
-            delay(RESTORE_DELAY_MS)
-            restoreJob = null
-            connectCurrentDevice(isReconnect = true)
-        }
-    }
-
     private fun beginControllerScan() {
+        if (links.getValue(CONTROLLER).busy || status(CONTROLLER).phase == ConnectionPhase.SCANNING || !checkAvailability()) return
+        parking.wake()
+        window?.cancel()
         val settings = applicationState.runtime.state.value.settings
         if (settings.controllerProfile == ControllerProfile.NONE) {
             setControllerError("请先选择控制器协议")
@@ -502,8 +473,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }
         controllerReconnectJob?.cancel()
         controllerReconnectJob = null
-        controllerReconnectScanning = false
-        controllerUserRequestedDisconnect = false
         controllerDevices.clear()
         applicationState.runtime.setControllerDevices(emptyList())
         setControllerConnection(ConnectionPhase.SCANNING, "正在搜索附近控制器", connected = false)
@@ -542,16 +511,13 @@ class BmsForegroundService : Service(), BleClient.Listener {
             return
         }
         stopControllerScan()
+        if (!checkAvailability() || !links.getValue(CONTROLLER).begin(manual = true, selected = address)) return
+        parking.wake()
         controllerUserRequestedDisconnect = false
-        controllerRestoreJob?.cancel()
-        controllerRestoreJob = null
         controllerReconnectJob?.cancel()
         controllerReconnectJob = null
-        controllerReconnectScanning = false
         activeControllerAddress = address
         activeControllerName = name.ifBlank { controllerDevices[address]?.name ?: "控制器" }
-        controllerReconnectAttempt = 0
-        saveControllerConnectionPreference(resume = true)
         connectCurrentController(isReconnect = false)
     }
 
@@ -566,33 +532,25 @@ class BmsForegroundService : Service(), BleClient.Listener {
             geruitePassword = settings.geruiteControllerPassword,
         )
         if (profile == ControllerProfile.NONE || protocol == null) {
+            links.getValue(CONTROLLER).reset()
             controllerUserRequestedDisconnect = true
-            saveControllerConnectionPreference(resume = false)
             setControllerError(if (profile == ControllerProfile.NONE) "请先选择控制器协议" else "当前控制器协议尚未接入")
             return
         }
-        if (!controllerBleClient.hasPermissions()) {
-            controllerUserRequestedDisconnect = true
-            saveControllerConnectionPreference(resume = false)
-            setControllerError("蓝牙权限已关闭，请打开应用后重新授权")
-            return
-        }
-        if (!controllerBleClient.isBluetoothEnabled()) {
-            setControllerError("系统蓝牙未开启")
-            return
-        }
+        if (!checkAvailability()) return
         controllerProtocol = protocol
         activeYanxinPassword = if (profile == ControllerProfile.YANXIN) settings.yanxinControllerPassword else ""
         activeXiaohaoPassword = if (profile == ControllerProfile.XIAOHAO) settings.xiaohaoControllerPassword else ""
         activeGeruitePassword = if (profile == ControllerProfile.GERUITE) settings.geruiteControllerPassword else ""
         resetControllerDiagnostics(profile)
         currentControllerMetrics = ControllerMetrics()
-        applicationState.runtime.setControllerMetrics(currentControllerMetrics)
+        if (!isReconnect) applicationState.runtime.setControllerMetrics(currentControllerMetrics)
         controllerChannelReadyAt = 0
         lastControllerNotificationAt = 0
         lastControllerTelemetryAt = 0
         val phase = if (isReconnect) ConnectionPhase.RECONNECTING else ConnectionPhase.CONNECTING
-        setControllerConnection(phase, if (isReconnect) "正在重新连接" else "正在连接", false, lastDataAt = 0)
+        setControllerConnection(phase, if (isReconnect) "正在重新连接" else "正在连接", false,
+            if (isReconnect) applicationState.runtime.state.value.controllerConnection.lastDataAt else 0)
         controllerBleClient.connect(activeControllerAddress, profile)
         controllerConnectTimeoutJob?.cancel()
         controllerConnectTimeoutJob = scope.launch {
@@ -603,56 +561,35 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }
     }
 
-    private fun disconnectControllerByUser() {
-        controllerUserRequestedDisconnect = true
-        controllerRestoreJob?.cancel()
-        controllerRestoreJob = null
-        controllerReconnectJob?.cancel()
-        controllerReconnectJob = null
-        controllerReconnectScanning = false
-        controllerConnectTimeoutJob?.cancel()
-        controllerProtocolJob?.cancel()
-        lastControllerTelemetryAt = 0
-        saveControllerConnectionPreference(resume = false)
-        controllerBleClient.disconnect()
-        setControllerConnection(ConnectionPhase.IDLE, "已断开", false)
-        publishSelectedSpeed(System.currentTimeMillis())
-        updateCombinedNotification()
-    }
-
-    private fun restoreControllerConnectionIfNeeded() {
-        val settings = applicationState.runtime.state.value.settings
-        if (settings.controllerProfile == ControllerProfile.NONE || !settings.resumeControllerConnection ||
-            settings.controllerLastDeviceAddress.isBlank() || controllerBleClient.isConnected ||
-            controllerReconnectJob?.isActive == true || controllerRestoreJob?.isActive == true
-        ) return
-        if (!controllerBleClient.hasPermissions()) {
-            setControllerConnection(ConnectionPhase.IDLE, "请打开应用并允许蓝牙权限", false)
-            return
-        }
-        if (!controllerBleClient.isBluetoothEnabled()) {
-            setControllerConnection(ConnectionPhase.IDLE, "系统蓝牙未开启", false)
-            return
-        }
-        activeControllerAddress = settings.controllerLastDeviceAddress
-        activeControllerName = settings.controllerLastDeviceName.ifBlank { "控制器" }
-        controllerUserRequestedDisconnect = false
-        controllerRestoreJob = scope.launch {
-            delay(RESTORE_DELAY_MS + 350L)
-            controllerRestoreJob = null
-            connectCurrentController(isReconnect = true)
-        }
-    }
-
     private fun applySettingsChange() {
         val settings = applicationState.runtime.state.value.settings
+        val old = previousSettings
+        previousSettings = settings
+        for (role in DeviceRole.entries) {
+            if (old.binding(role).address.isNotBlank() && settings.binding(role).address.isBlank()) {
+                pause(role, forget = true)
+            } else if (old.canRestore(role) && !settings.canRestore(role)) {
+                val link = links.getValue(role)
+                if (!link.busy) cancelRetry(role)
+                link.cancelWait()
+                if (link.busy && link.candidate == null && status(role).phase != ConnectionPhase.CONNECTED) {
+                    closeLink(role)
+                    link.reset()
+                }
+                if (!link.busy && !link.paused && status(role).phase != ConnectionPhase.SCANNING) {
+                    showOffline(role, ConnectionPhase.IDLE, "未连接")
+                }
+            } else if (!old.canRestore(role) && settings.canRestore(role)) {
+                restore(role)
+            }
+        }
         publishSelectedSpeed(System.currentTimeMillis())
         applicationState.runtime.setSpeedTest(speedManager.applyCorrection(settings.speedCorrectionPercent))
         applicationState.runtime.setRide(correctedRideSnapshot(rideManager.current()))
         val profileChanged = protocolEngine.profile != settings.profile
         val antChannelChanged = settings.profile == BmsProfile.ANT &&
             (pendingAntBleChannel ?: activeAntBleChannel) != settings.antChannelForDevice(activeDeviceAddress)
-        if (antChannelChanged && activeDeviceAddress.isNotBlank() && !userRequestedDisconnect) {
+        if (antChannelChanged && links.getValue(BATTERY).busy && !userRequestedDisconnect) {
             restartForAntChannelChange()
         } else if (profileChanged && activeDeviceAddress.isNotBlank() && !userRequestedDisconnect) {
             resetDiagnostics(settings.profile)
@@ -704,7 +641,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             !controllerUserRequestedDisconnect
         ) {
             if (settings.controllerProfile == ControllerProfile.NONE) {
-                disconnectControllerByUser()
+                pause(CONTROLLER)
             } else if (yanxinPasswordChanged) {
                 applicationState.runtime.addLog("雁鑫控制器密码已更新")
                 requestControllerReconnect("正在应用雁鑫控制器密码", closeCurrent = true, resetAttempts = true)
@@ -736,8 +673,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         batteryChannelSwitching = true
         batteryEventGeneration += 1
         val generation = batteryEventGeneration
-        restoreJob?.cancel()
-        restoreJob = null
         reconnectJob?.cancel()
         protocolJob?.cancel()
         connectTimeoutJob?.cancel()
@@ -748,7 +683,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         currentMetrics = BmsMetrics()
         applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = currentGps.speedKmh))
         resetRangeEstimate()
-        reconnectAttempt = 0
         val target = applicationState.runtime.state.value.settings.antChannelForDevice(activeDeviceAddress)
         pendingAntBleChannel = target
         resetDiagnostics(BmsProfile.ANT)
@@ -793,24 +727,229 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }.onFailure { applicationState.runtime.addLog("清空测速记录失败：${it.message ?: "未知错误"}") }
     }
 
-    private fun stopRuntime() {
+    private fun status(role: DeviceRole) = applicationState.runtime.state.value.let {
+        if (role == BATTERY) it.connection else it.controllerConnection
+    }
+
+    private fun showOffline(role: DeviceRole, phase: ConnectionPhase, message: String) {
+        if (role == BATTERY) setConnection(phase, message, false)
+        else setControllerConnection(phase, message, false)
+    }
+
+    private fun cancelRetry(role: DeviceRole) {
+        if (role == BATTERY) reconnectJob?.cancel() else controllerReconnectJob?.cancel()
+        if (links.getValue(role).waiting) window?.cancel()
+    }
+
+    private fun closeLink(role: DeviceRole) {
+        if (role == BATTERY) {
+            batteryEventGeneration++
+            batteryChannelSwitching = false
+            pendingAntBleChannel = null
+            protocolJob?.cancel()
+            connectTimeoutJob?.cancel()
+            scanTimeoutJob?.cancel()
+            channelReadyAt = 0
+            lastTelemetryAt = 0
+            rideManager.interruptPower()
+            resetRangeEstimate()
+            bleClient.close()
+        } else {
+            controllerProtocolJob?.cancel()
+            controllerConnectTimeoutJob?.cancel()
+            controllerScanTimeoutJob?.cancel()
+            controllerChannelReadyAt = 0
+            lastControllerTelemetryAt = 0
+            controllerBleClient.close()
+        }
+    }
+
+    private fun pause(role: DeviceRole, forget: Boolean = false) {
+        cancelRetry(role)
+        links.getValue(role).reset(pause = !forget)
+        if (role == BATTERY) userRequestedDisconnect = true else controllerUserRequestedDisconnect = true
+        closeLink(role)
+        if (!forget) {
+            showOffline(role, ConnectionPhase.PAUSED, "已暂停")
+        } else if (role == BATTERY) {
+            activeDeviceAddress = ""
+            activeDeviceName = ""
+            currentMetrics = BmsMetrics()
+            applicationState.runtime.setMetrics(currentMetrics)
+            applicationState.runtime.setConnection(ConnectionStatus())
+        } else {
+            activeControllerAddress = ""
+            activeControllerName = ""
+            currentControllerMetrics = ControllerMetrics()
+            applicationState.runtime.setControllerMetrics(currentControllerMetrics)
+            applicationState.runtime.setControllerConnection(ConnectionStatus())
+        }
+        updateCombinedNotification()
+    }
+
+    private fun checkAvailability(): Boolean {
+        if (stopping) return false
+        val problem = when {
+            !bleClient.hasPermissions() -> "需要授权附近设备或位置权限"
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED -> "需要授权精确位置"
+            !runCatching { bleClient.isBluetoothEnabled() }.getOrDefault(false) -> "系统蓝牙未开启"
+            else -> null
+        }
+        if (problem != blockedReason) {
+            blockedReason = problem
+            for ((role, link) in links) {
+                if (link.paused) continue
+                if (problem == null) {
+                    showOffline(role, ConnectionPhase.IDLE, "未连接")
+                    if (settings.canRestore(role)) restore(role)
+                } else {
+                    cancelRetry(role)
+                    link.reset()
+                    closeLink(role)
+                    showOffline(role, ConnectionPhase.BLOCKED, problem)
+                }
+            }
+        }
+        return problem == null
+    }
+
+    private fun restore(role: DeviceRole, manual: Boolean = false) {
+        val device = settings.binding(role)
+        if (device.address.isBlank() || (!manual && !settings.canRestore(role))) return
+        if (status(role).phase == ConnectionPhase.SCANNING || !checkAvailability()) return
+        if (role == CONTROLLER && settings.controllerProfile == ControllerProfile.NONE) return
+        if (!links.getValue(role).begin(manual)) return
+        applicationState.runtime.addLog(if (role == BATTERY) "发起已绑定电池连接" else "发起已绑定控制器连接")
+        if (manual) parking.wake()
+        if (role == BATTERY) {
+            reconnectJob?.cancel()
+            userRequestedDisconnect = false
+            activeDeviceAddress = device.address
+            activeDeviceName = device.name.ifBlank { "BMS" }
+            activeAdvertisement = devices[device.address]?.advertisement ?: byteArrayOf()
+            connectCurrentDevice(isReconnect = true)
+        } else {
+            controllerReconnectJob?.cancel()
+            controllerUserRequestedDisconnect = false
+            activeControllerAddress = device.address
+            activeControllerName = device.name.ifBlank { "控制器" }
+            connectCurrentController(isReconnect = true)
+        }
+    }
+
+    private fun confirmBinding(role: DeviceRole, address: String, name: String) {
+        val link = links.getValue(role)
+        if (link.candidate == null) {
+            link.cancelWait()
+            return
+        }
+        applicationState.changeSettings { current ->
+            if (previousSettings.binding(role).address.isNotBlank() && current.binding(role).address.isBlank()) {
+                return@changeSettings current
+            }
+            val verified = link.validData(current.binding(role), address, name) ?: return@changeSettings current
+            previousSettings = previousSettings.withBinding(role, verified)
+            val updated = current.withBinding(role, verified)
+            if (role == BATTERY && updated.profile == BmsProfile.ANT) {
+                updated.copy(antBleChannelsByDevice = updated.antBleChannelsByDevice + (address.uppercase() to activeAntBleChannel))
+            } else updated
+        }
+    }
+
+    private fun requestReconnect(reason: String, closeCurrent: Boolean, resetAttempts: Boolean = false) {
+        if (batteryChannelSwitching || userRequestedDisconnect) return
+        recordDiagnosticRecovery(reason)
+        retry(BATTERY, reason, closeCurrent, resetAttempts)
+    }
+
+    private fun requestControllerReconnect(reason: String, closeCurrent: Boolean, resetAttempts: Boolean = false) {
+        if (!controllerUserRequestedDisconnect) retry(CONTROLLER, reason, closeCurrent, resetAttempts)
+    }
+
+    private fun retry(role: DeviceRole, reason: String, closeCurrent: Boolean, resetAttempts: Boolean) {
+        val link = links.getValue(role)
+        if (!link.busy || !checkAvailability()) return
+        if (closeCurrent) closeLink(role)
+        if (resetAttempts) link.cancelWait()
+        val eligible = settings.canRestore(role)
+        val wasCandidate = link.candidate != null
+        val waitMs = link.failed(eligible)
+        if (!eligible) {
+            showOffline(role, ConnectionPhase.ERROR, if (wasCandidate) "未收到有效数据，绑定失败" else reason)
+            return
+        }
+        if (waitMs == null) {
+            showOffline(role, ConnectionPhase.WAITING_DEVICE, "等待设备上线")
+            return
+        }
+        val message = if (wasCandidate) "绑定失败，正在恢复原设备" else "重连中（${link.failures}/6）"
+        applicationState.runtime.addLog("$reason，$message")
+        showOffline(role, ConnectionPhase.RECONNECTING, message)
+        val job = scope.launch {
+            delay(waitMs)
+            if (role == BATTERY) reconnectJob = null else controllerReconnectJob = null
+            restore(role)
+        }
+        if (role == BATTERY) reconnectJob = job else controllerReconnectJob = job
+    }
+
+    private fun scanWaiting(now: Long) {
+        if (now < nextScanAt || window?.isActive == true) return
+        if (links.keys.any { status(it).phase == ConnectionPhase.SCANNING }) return
+        val waiting = links.filter { (role, link) -> link.waiting && settings.canRestore(role) }.keys
+        if (waiting.isEmpty()) return
+        nextScanAt = now + 30_000L
+        val addresses = waiting.map { settings.binding(it).address }.toSet()
+        window = scope.launch {
+            val scan = coroutineContext[Job]!!
+            scanner.scan(addresses, onFound = { address, rssi ->
+                scope.launch {
+                    if (scan.isActive) waiting.forEach { role ->
+                        if (links.getValue(role).waiting && settings.binding(role).matches(address)) {
+                            if (role == BATTERY) recordDiagnosticReconnectProbe(rssi, null)
+                            restore(role)
+                        }
+                    }
+                }
+            }, onError = { applicationState.runtime.addLog(it) })
+        }
+    }
+
+    private fun stopRuntime(sleeping: Boolean = false) {
+        if (stopping) return
+        stopping = true
+        tickJob?.cancel()
+        window?.cancel()
+        for ((role, link) in links) {
+            cancelRetry(role)
+            link.reset()
+        }
+        runCatching { applicationState.runtime.setRide(correctedRideSnapshot(rideManager.finish())) }
+            .onFailure { applicationState.runtime.addLog("结束行程失败：${it.message}") }
         userRequestedDisconnect = true
         controllerUserRequestedDisconnect = true
-        restoreJob?.cancel()
-        restoreJob = null
-        controllerRestoreJob?.cancel()
-        controllerRestoreJob = null
-        saveConnectionPreference(resume = false)
-        saveControllerConnectionPreference(resume = false)
-        resetRangeEstimate()
-        bleClient.disconnect()
-        controllerBleClient.disconnect()
+        DeviceRole.entries.forEach { role ->
+            closeLink(role)
+            val message = when {
+                !sleeping -> "本次使用已结束"
+                settings.canRestore(role) -> "已休眠 · 已暂停搜索，下次打开自动连接"
+                else -> "已休眠"
+            }
+            showOffline(role, ConnectionPhase.SLEEPING, message)
+        }
+        if (speedManager.current().running) toggleSpeed("骑行测速")
+        resetSpeed()
+        applicationState.runtime.setGps(GpsState())
+        applicationState.runtime.setMetrics(applicationState.runtime.state.value.metrics.copy(speedKmh = 0.0))
+        locationController.stop()
+        accelerometer.stop()
+        releaseWakeLock()
+        applicationState.runtime.setServiceRunning(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun startSensors() {
-        ensureLocationStarted()
         if (!accelerometer.start()) applicationState.runtime.addLog("当前设备没有可用的加速度传感器")
     }
 
@@ -834,12 +973,13 @@ class BmsForegroundService : Service(), BleClient.Listener {
     }
 
     private fun tick(now: Long) {
+        val elapsed = SystemClock.elapsedRealtime()
+        if (checkAvailability()) scanWaiting(elapsed)
         // 厂商定位服务偶尔会注册成功但不再回调，周期检查会由 LocationController 节流重注册。
-        if (now - lastGpsEnsureAt >= GPS_ENSURE_INTERVAL_MS) {
+        if (now - lastGpsEnsureAt >= GPS_ENSURE_INTERVAL_MS && locationPermissionGranted()) {
             lastGpsEnsureAt = now
             ensureLocationStarted()
         }
-        val connection = applicationState.runtime.state.value.connection
         val channelConnected = bleClient.isConnected && channelReadyAt > 0
         val telemetryFresh = lastTelemetryAt > 0 && now - lastTelemetryAt <= BMS_OFFLINE_TIMEOUT_MS
         val lanbaoResponseFresh = protocolEngine.profile == BmsProfile.LANBAO && lastLanbaoResponseAt > 0 &&
@@ -857,20 +997,20 @@ class BmsForegroundService : Service(), BleClient.Listener {
         ) {
             requestControllerReconnect("连续 30 秒没有收到控制器数据", closeCurrent = true)
         }
-        if (connection.phase in listOf(ConnectionPhase.CONNECTING, ConnectionPhase.DISCOVERING) &&
-            channelReadyAt == 0L
-        ) {
-            // 连接阶段由单独超时任务处理，这里不重复触发。
-        }
 
         val gpsFresh = currentGps.lastUpdatedAt > 0 && now - currentGps.lastUpdatedAt <= GPS_FRESH_MS
         if (!gpsFresh && currentGps.rawSpeedKmh != 0.0) {
             currentGps = currentGps.copy(rawSpeedKmh = 0.0, available = false)
         }
-        val selectedRawSpeedKmh = resolvedVehicleSpeed(now)?.speedKmh ?: 0.0
-        publishSelectedSpeed(now, selectedRawSpeedKmh)
-        val metricsFresh = telemetryFresh && currentMetrics.voltageV != null && currentMetrics.currentA != null
-        val online = channelConnected && telemetryFresh
+        val controllerLive = controllerChannelConnected && controllerTelemetryFresh && now - lastControllerTelemetryAt <= 5_000L
+        val controllerSpeed = ControllerSpeedCalculator.calculateControllerSpeed(currentControllerMetrics, settings)?.takeIf { controllerLive }
+        val controllerMoving = controllerLive && (controllerSpeed?.let { it >= 1.5 } ?: ((currentControllerMetrics.motorRpm ?: 0.0) > 30.0))
+        val gpsSpeed = currentGps.rawSpeedKmh.takeIf { gpsFresh }
+        val selected = resolvedVehicleSpeed(now)?.speedKmh
+        publishSelectedSpeed(now, selected ?: 0.0)
+        val online = channelConnected && telemetryFresh && now - lastTelemetryAt <= 5_000L
+        val metricsFresh = online && now - lastPowerSampleAt in 0..GPS_FRESH_MS &&
+            currentMetrics.voltageV != null && currentMetrics.currentA != null
         val rangeDistance = pendingRangeDistanceMeters.takeIf { hasPendingRangeDistance }
         pendingRangeDistanceMeters = 0.0
         hasPendingRangeDistance = false
@@ -897,8 +1037,8 @@ class BmsForegroundService : Service(), BleClient.Listener {
         val ride = rideManager.update(
             RideUpdateInput(
                 timestamp = now,
-                offlineAt = lastTelemetryAt.takeIf { it > 0 },
-                speedKmh = selectedRawSpeedKmh,
+                controllerMoving = controllerMoving,
+                speedKmh = selected ?: controllerSpeed ?: gpsSpeed,
                 gpsSpeedKmh = if (gpsFresh) currentGps.rawSpeedKmh else 0.0,
                 gpsDistance30sMeters = currentGps.distance30sMeters,
                 accelerationStdDev = acceleration,
@@ -907,12 +1047,27 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 gpsAvailable = gpsFresh,
                 accelerationAvailable = acceleration != null,
                 bmsMetricsAvailable = metricsFresh,
-                online = online,
-                startRecognitionEnabled = online,
+                online = online || controllerLive,
+                startRecognitionEnabled = online || controllerLive,
             ),
         )
         applicationState.runtime.setRide(correctedRideSnapshot(ride))
-        if (ride.isRiding) applicationState.runtime.setTrack(trackRecorder.preview())
+        if (ride.isRiding) {
+            val track = trackRecorder.preview()
+            applicationState.runtime.setTrack(track)
+            if (elapsed - lastSnapshotAt >= 30_000L) {
+                lastSnapshotAt = elapsed
+                rideManager.pendingRecord(track)?.let { pending ->
+                    runCatching { applicationState.historyStore.savePending(correctedRecord(pending)) }
+                        .onFailure { applicationState.runtime.addLog("临时行程保存失败：${it.message}") }
+                }
+            }
+        }
+        val watts = if (metricsFresh) currentMetrics.voltageV!! * currentMetrics.currentA!! else 0.0
+        val moving = RideManager.vehicleMoving(controllerMoving, gpsSpeed ?: 0.0, currentGps.distance30sMeters, watts)
+        if (parking.shouldSleep(elapsed, moving, ride.isRiding)) {
+            stopRuntime(sleeping = true)
+        }
     }
 
     private fun resolvedVehicleSpeed(now: Long) = applicationState.runtime.state.value.settings.let { settings ->
@@ -921,7 +1076,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }
         val controllerSpeed = ControllerSpeedCalculator.calculateControllerSpeed(currentControllerMetrics, settings)
             ?.takeIf {
-                lastControllerTelemetryAt > 0 && now - lastControllerTelemetryAt <= CONTROLLER_OFFLINE_TIMEOUT_MS
+                lastControllerTelemetryAt > 0 && now - lastControllerTelemetryAt <= GPS_FRESH_MS
             }
         ControllerSpeedCalculator.resolve(settings.speedSource, gpsSpeed, controllerSpeed)
     }
@@ -934,7 +1089,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         val displaySpeedKmh = SpeedCalculator.correctSpeed(rawSpeedKmh, settings.speedCorrectionPercent)
         currentGps = currentGps.copy(speedKmh = displaySpeedKmh)
         applicationState.runtime.setGps(currentGps)
-        applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = displaySpeedKmh))
+        applicationState.runtime.setMetrics(applicationState.runtime.state.value.metrics.copy(speedKmh = displaySpeedKmh))
         applicationState.runtime.setSpeedTest(
             speedManager.updateCurrentSpeed(
                 rawSpeedKmh = rawSpeedKmh,
@@ -946,6 +1101,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
     }
 
     private fun handleNativeGpsSpeed(fix: GpsFix) {
+        if (stopping) return
         val filtered = nativeGpsSpeedFilter.update(fix)
         val rawSpeedKmh = filtered.speedMps?.times(3.6) ?: return
         lastNativeGpsSpeedAt = filtered.timestamp
@@ -966,6 +1122,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
     }
 
     private fun handleLocation(fix: GpsFix) {
+        if (stopping) return
         val filtered = gpsFilter.update(fix)
         val previous = currentGps
         // 地图当前位置只要求坐标和精度有效；轨迹记录仍使用下方 filtered.coordinateAccepted 严格门控。
@@ -1006,8 +1163,8 @@ class BmsForegroundService : Service(), BleClient.Listener {
         val displaySpeedKmh = SpeedCalculator.correctSpeed(selectedRawSpeedKmh, settings.speedCorrectionPercent)
         currentGps = currentGps.copy(speedKmh = displaySpeedKmh)
         applicationState.runtime.setGps(currentGps)
-        applicationState.runtime.setMetrics(currentMetrics.copy(speedKmh = displaySpeedKmh))
-        val power = currentMetrics.powerW ?: currentMetrics.voltageV?.let { voltage ->
+        applicationState.runtime.setMetrics(applicationState.runtime.state.value.metrics.copy(speedKmh = displaySpeedKmh))
+        val power = if (lastTelemetryAt == 0L || System.currentTimeMillis() - lastPowerSampleAt > GPS_FRESH_MS) 0.0 else currentMetrics.powerW ?: currentMetrics.voltageV?.let { voltage ->
             currentMetrics.currentA?.let { current -> voltage * current }
         } ?: 0.0
         val speedSnapshot = if (filtered.distanceMeters != null || fallbackSpeedAccepted) {
@@ -1043,16 +1200,22 @@ class BmsForegroundService : Service(), BleClient.Listener {
         if (added) applicationState.runtime.setTrack(trackRecorder.preview())
     }
 
-    private fun saveRideRecord(record: RideRecord, endTime: Long) {
+    private fun correctedRecord(record: RideRecord): RideRecord {
         val correction = applicationState.runtime.state.value.settings.speedCorrectionPercent
-        val displayRecord = record.copy(
+        return record.copy(
             maxSpeedKmh = SpeedCalculator.correctSpeed(record.maxSpeedKmh, correction),
             averageSpeedKmh = SpeedCalculator.correctSpeed(record.averageSpeedKmh, correction),
             telemetry = record.telemetry.map { point ->
                 point.copy(speedKmh = SpeedCalculator.correctSpeed(point.speedKmh, correction))
             },
         )
+    }
+
+    private fun saveRideRecord(record: RideRecord, endTime: Long) {
+        val displayRecord = correctedRecord(record)
+        lastSnapshotAt = 0L
         runCatching {
+            applicationState.historyStore.savePending(displayRecord)
             applicationState.historyStore.prependRide(displayRecord)
             applicationState.runtime.setRideHistory(applicationState.historyStore.loadRides())
             applicationState.runtime.setTrack(displayRecord.track)
@@ -1583,9 +1746,10 @@ class BmsForegroundService : Service(), BleClient.Listener {
         currentMetrics = currentMetrics.merge(parsed.metrics).copy(speedKmh = currentGps.speedKmh)
         applicationState.runtime.setMetrics(currentMetrics)
         if (hasTelemetry(parsed.metrics)) {
+            if (parsed.metrics.currentA != null) lastPowerSampleAt = receivedAt
+            confirmBinding(BATTERY, activeDeviceAddress, activeDeviceName)
             if (protocolEngine.profile == BmsProfile.LANBAO) updateDiagnostics { it.copy(lastError = "") }
             lastTelemetryAt = receivedAt
-            reconnectAttempt = 0
             if (applicationState.runtime.state.value.connection.phase != ConnectionPhase.CONNECTED ||
                 receivedAt - lastConnectionPublishAt >= CONNECTION_PUBLISH_INTERVAL_MS
             ) {
@@ -1607,7 +1771,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         lastControllerTelemetryAt = 0
         controllerProtocol?.reset()
         recordControllerDiagnosticChannel(channel)
-        setControllerConnection(ConnectionPhase.WAITING_DATA, "已连接，等待控制器数据", true, lastDataAt = 0)
+        setControllerConnection(ConnectionPhase.WAITING_DATA, "已连接，等待控制器数据", true)
         applicationState.runtime.addLog(
             "控制器通道：${channel.service.uuid} / ${channel.notifyCharacteristics.joinToString { it.uuid.toString() }} / " +
                 channel.writeCharacteristic.uuid,
@@ -1642,11 +1806,11 @@ class BmsForegroundService : Service(), BleClient.Listener {
         results.forEach { result ->
             val metrics = result.metrics ?: return@forEach
             if (!hasControllerTelemetry(metrics)) return@forEach
+            confirmBinding(CONTROLLER, activeControllerAddress, activeControllerName)
             currentControllerMetrics = currentControllerMetrics.merge(metrics)
             applicationState.runtime.setControllerMetrics(currentControllerMetrics)
             lastControllerTelemetryAt = now
             publishSelectedSpeed(now)
-            controllerReconnectAttempt = 0
             setControllerConnection(ConnectionPhase.CONNECTED, "数据正常", true, now)
             updateCombinedNotification()
         }
@@ -1671,102 +1835,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         }
     }
 
-    private fun requestReconnect(reason: String, closeCurrent: Boolean, resetAttempts: Boolean = false) {
-        if (batteryChannelSwitching || userRequestedDisconnect || activeDeviceAddress.isBlank() || reconnectJob?.isActive == true) return
-        restoreJob?.cancel()
-        restoreJob = null
-        if (!bleClient.hasPermissions()) {
-            userRequestedDisconnect = true
-            saveConnectionPreference(resume = false)
-            setError("蓝牙权限已关闭，请打开应用后重新授权")
-            return
-        }
-        if (!bleClient.isBluetoothEnabled()) {
-            setError("系统蓝牙未开启，请开启后手动重连")
-            return
-        }
-        recordDiagnosticRecovery(reason)
-        if (resetAttempts) reconnectAttempt = 0
-        protocolJob?.cancel()
-        connectTimeoutJob?.cancel()
-        if (closeCurrent) bleClient.disconnect()
-        reconnectAttempt += 1
-        if (reconnectAttempt > MAX_RECONNECT_ATTEMPTS) {
-            setError("多次重连失败，请手动重新连接")
-            saveConnectionPreference(resume = false)
-            return
-        }
-        applicationState.runtime.addLog("$reason，准备第 $reconnectAttempt 次重连")
-        setConnection(ConnectionPhase.RECONNECTING, "已断开，正在重连", false)
-        val delayMs = RECONNECT_DELAYS_MS.getOrElse(reconnectAttempt - 1) { RECONNECT_DELAYS_MS.last() }
-        val probeDurationMs = (delayMs - 100L).coerceIn(400L, 1_200L)
-        bleClient.probeRssi(activeDeviceAddress, probeDurationMs) { rssi, scanErrorCode ->
-            scope.launch {
-                recordDiagnosticReconnectProbe(rssi, scanErrorCode)
-                val message = when {
-                    scanErrorCode != null -> "重连探测失败（扫描错误码 $scanErrorCode）"
-                    rssi != null -> "重连探测：设备可见，RSSI $rssi dBm"
-                    else -> "重连探测：未发现目标设备"
-                }
-                applicationState.runtime.addLog(message)
-            }
-        }
-        reconnectJob = scope.launch {
-            delay(delayMs)
-            connectCurrentDevice(isReconnect = true)
-        }
-    }
-
-    private fun requestControllerReconnect(reason: String, closeCurrent: Boolean, resetAttempts: Boolean = false) {
-        if (controllerUserRequestedDisconnect || activeControllerAddress.isBlank() ||
-            controllerReconnectJob?.isActive == true
-        ) return
-        controllerRestoreJob?.cancel()
-        controllerRestoreJob = null
-        if (!controllerBleClient.hasPermissions()) {
-            controllerUserRequestedDisconnect = true
-            saveControllerConnectionPreference(resume = false)
-            setControllerError("蓝牙权限已关闭，请打开应用后重新授权")
-            return
-        }
-        if (!controllerBleClient.isBluetoothEnabled()) {
-            setControllerError("系统蓝牙未开启，请开启后手动重连")
-            return
-        }
-        if (resetAttempts) controllerReconnectAttempt = 0
-        controllerProtocolJob?.cancel()
-        controllerConnectTimeoutJob?.cancel()
-        controllerReconnectScanning = false
-        if (closeCurrent) controllerBleClient.disconnect()
-        controllerReconnectAttempt += 1
-        if (controllerReconnectAttempt > MAX_RECONNECT_ATTEMPTS) {
-            setControllerError("控制器多次重连失败，请手动重新连接")
-            saveControllerConnectionPreference(resume = false)
-            return
-        }
-        applicationState.runtime.addLog("$reason，准备第 $controllerReconnectAttempt 次重连")
-        setControllerConnection(ConnectionPhase.RECONNECTING, "已断开，正在重连", false)
-        val delayMs = RECONNECT_DELAYS_MS.getOrElse(controllerReconnectAttempt - 1) { RECONNECT_DELAYS_MS.last() }
-        val scanWaitMs = delayMs.coerceAtLeast(CONTROLLER_RECONNECT_SCAN_MIN_MS)
-        controllerReconnectScanning = true
-        controllerBleClient.startScan("")
-        controllerReconnectJob = scope.launch {
-            delay(scanWaitMs)
-            controllerReconnectScanning = false
-            controllerBleClient.stopScan()
-            applicationState.runtime.addLog("重连扫描暂未发现控制器，尝试上次蓝牙地址")
-            controllerReconnectJob = null
-            connectCurrentController(isReconnect = true)
-        }
-    }
-
-    private fun isControllerReconnectTarget(device: ScannedDevice): Boolean {
-        if (device.address.equals(activeControllerAddress, ignoreCase = true)) return true
-        val targetName = activeControllerName.trim()
-        return targetName.isNotEmpty() && targetName !in setOf("控制器", "未命名设备") &&
-            device.name.trim().equals(targetName, ignoreCase = true)
-    }
-
     private fun setConnection(
         phase: ConnectionPhase,
         message: String,
@@ -1782,7 +1850,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 message = message,
                 connected = connected,
                 lastDataAt = lastDataAt,
-                reconnectAttempt = reconnectAttempt,
+                reconnectAttempt = links.getValue(BATTERY).failures,
             ),
         )
     }
@@ -1809,7 +1877,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
                 message = message,
                 connected = connected,
                 lastDataAt = lastDataAt,
-                reconnectAttempt = controllerReconnectAttempt,
+                reconnectAttempt = links.getValue(CONTROLLER).failures,
             ),
         )
     }
@@ -1819,31 +1887,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         setControllerConnection(ConnectionPhase.ERROR, message, false)
         applicationState.runtime.addLog("控制器：$message")
         updateCombinedNotification()
-    }
-
-    private fun saveConnectionPreference(resume: Boolean) {
-        val current = applicationState.runtime.state.value.settings
-        val next = current.copy(
-            lastDeviceAddress = activeDeviceAddress,
-            lastDeviceName = activeDeviceName,
-            resumeConnection = resume,
-            antBleChannelsByDevice = if (current.profile == BmsProfile.ANT && activeDeviceAddress.isNotBlank()) {
-                current.antBleChannelsByDevice + (activeDeviceAddress.uppercase(Locale.ROOT) to current.antBleChannel)
-            } else current.antBleChannelsByDevice,
-        )
-        applicationState.preferences.save(next)
-        applicationState.runtime.setSettings(next)
-    }
-
-    private fun saveControllerConnectionPreference(resume: Boolean) {
-        val current = applicationState.runtime.state.value.settings
-        val next = current.copy(
-            controllerLastDeviceAddress = activeControllerAddress,
-            controllerLastDeviceName = activeControllerName,
-            resumeControllerConnection = resume,
-        )
-        applicationState.preferences.save(next)
-        applicationState.runtime.setSettings(next)
     }
 
     override fun onDeviceFound(device: ScannedDevice) {
@@ -1863,6 +1906,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     override fun onConnectionState(message: String, connected: Boolean) {
         launchBatteryEvent {
+            if (!links.getValue(BATTERY).busy) return@launchBatteryEvent
             val phase = if (connected) ConnectionPhase.DISCOVERING else ConnectionPhase.CONNECTING
             setConnection(phase, message, connected)
         }
@@ -1882,7 +1926,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
             )
             protocolEngine.reset()
             recordDiagnosticChannel(channel)
-            setConnection(ConnectionPhase.WAITING_DATA, "已连接，等待 BMS 数据", true, lastDataAt = 0)
+            setConnection(ConnectionPhase.WAITING_DATA, "已连接，等待 BMS 数据", true)
             applicationState.runtime.addLog(
                 "BLE 通道：通知 ${channel.notifyService.uuid}/${channel.notifyCharacteristic.uuid}；写入 ${channel.writeService.uuid}/${channel.writeCharacteristic.uuid}",
             )
@@ -1897,6 +1941,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     override fun onNotification(value: ByteArray) {
         launchBatteryEvent {
+            if (channelReadyAt == 0L || !links.getValue(BATTERY).busy) return@launchBatteryEvent
             val now = System.currentTimeMillis()
             lastNotificationAt = now
             val batch = protocolEngine.pushNotificationDetailed(value)
@@ -1921,14 +1966,13 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     override fun onDisconnected(status: Int) {
         launchBatteryEvent {
+            if (!links.getValue(BATTERY).busy) return@launchBatteryEvent
             protocolJob?.cancel()
             connectTimeoutJob?.cancel()
             channelReadyAt = 0
             resetRangeEstimate()
-            val now = System.currentTimeMillis()
-            applicationState.runtime.setRide(
-                correctedRideSnapshot(rideManager.update(RideUpdateInput(timestamp = now, offlineAt = now, online = false))),
-            )
+            lastTelemetryAt = 0
+            rideManager.interruptPower()
             if (userRequestedDisconnect) {
                 setConnection(ConnectionPhase.IDLE, "已断开", false)
             } else {
@@ -1939,6 +1983,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     override fun onError(message: String) {
         launchBatteryEvent {
+            if (userRequestedDisconnect && status(BATTERY).phase != ConnectionPhase.SCANNING) return@launchBatteryEvent
             applicationState.runtime.addLog(message)
             val phase = applicationState.runtime.state.value.connection.phase
             if (activeDeviceAddress.isNotBlank() && !userRequestedDisconnect && phase != ConnectionPhase.SCANNING) {
@@ -1953,7 +1998,7 @@ class BmsForegroundService : Service(), BleClient.Listener {
         val generation = batteryEventGeneration
         val bleGeneration = bleClient.connectionGeneration
         scope.launch {
-            if (!batteryChannelSwitching && generation == batteryEventGeneration &&
+            if (!stopping && !batteryChannelSwitching && generation == batteryEventGeneration &&
                 bleGeneration == bleClient.connectionGeneration
             ) block()
         }
@@ -1984,18 +2029,18 @@ class BmsForegroundService : Service(), BleClient.Listener {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_bms)
-            .setContentTitle("BMS-HUD 后台运行中")
+            .setContentTitle("BMS-HUD 骑行版")
             .setContentText(content)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, "停止", stopIntent)
+            .addAction(0, "结束本次使用", stopIntent)
             .build()
     }
 
     private fun updateNotification(content: String) {
-        if (content == lastNotificationContent) return
+        if (stopping || content == lastNotificationContent) return
         lastNotificationContent = content
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(content))
     }
@@ -2083,7 +2128,8 @@ class BmsForegroundService : Service(), BleClient.Listener {
 
     companion object {
         const val ACTION_START = "com.bmshud.app.action.START"
-        const val ACTION_RESTORE = "com.bmshud.app.action.RESTORE"
+        const val ACTION_RETRY = "com.bmshud.ride.action.RETRY"
+        const val ACTION_RETRY_CONTROLLER = "com.bmshud.ride.action.RETRY_CONTROLLER"
         const val ACTION_START_SCAN = "com.bmshud.app.action.START_SCAN"
         const val ACTION_STOP_SCAN = "com.bmshud.app.action.STOP_SCAN"
         const val ACTION_CONNECT = "com.bmshud.app.action.CONNECT"
@@ -2110,7 +2156,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         private const val NOTIFICATION_ID = 1001
         private const val SCAN_TIMEOUT_MS = 12_000L
         private const val CONNECT_TIMEOUT_MS = 15_000L
-        private const val RESTORE_DELAY_MS = 800L
         private const val TICK_INTERVAL_MS = 1_000L
         private const val GPS_FRESH_MS = 5_000L
         private const val NATIVE_GPS_SPEED_FRESH_MS = 2_500L
@@ -2132,10 +2177,6 @@ class BmsForegroundService : Service(), BleClient.Listener {
         private const val MAX_DIAGNOSTIC_SAMPLES = 6
         private const val MAX_DIAGNOSTIC_STAGE_EVENTS = 20
         private const val MAX_DIAGNOSTIC_FRAME_BYTES = 96
-        private const val MAX_RECONNECT_ATTEMPTS = 6
-        private val RECONNECT_DELAYS_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 12_000L, 20_000L)
-        private const val CONTROLLER_RECONNECT_SCAN_MIN_MS = 2_500L
-        private const val CONTROLLER_RECONNECT_SETTLE_MS = 250L
 
         fun start(context: Context) = ContextCompat.startForegroundService(
             context,

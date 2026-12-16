@@ -8,6 +8,10 @@ import com.bmshud.app.model.TrackPoint
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -16,24 +20,42 @@ import kotlin.math.roundToInt
 /**
  * 统计记录使用应用私有 JSON 文件保存。写入先落到临时文件再替换，避免进程被杀时留下半个文件。
  */
-class HistoryStore(context: Context) {
-    private val directory = File(context.filesDir, "history").apply { mkdirs() }
+class HistoryStore internal constructor(private val directory: File, private val version: String) {
+    constructor(context: Context) : this(File(context.filesDir, "history").apply { mkdirs() },
+        context.getString(com.bmshud.app.R.string.app_version))
+
+    private val pendingFile = File(directory, "current.json")
     private val rideFile = File(directory, "rides.json")
     private val speedFile = File(directory, "speeds.json")
 
     @Synchronized
-    fun loadRides(): List<RideRecord> = readArray(rideFile).mapNotNull(::decodeRide)
+    fun loadRides(): List<RideRecord> = readArray(rideFile).map { requireNotNull(decodeRide(it)) { "骑行记录损坏" } }
 
     @Synchronized
     fun saveRides(records: List<RideRecord>) {
         writeArray(rideFile, JSONArray().apply {
-            records.take(MAX_HISTORY).forEach { put(encodeRide(it)) }
+            records.forEach { put(encodeRide(it)) }
         })
     }
 
     @Synchronized
+    fun savePending(record: RideRecord) {
+        writeArray(pendingFile, JSONArray().put(encodeRide(record)))
+    }
+
+    @Synchronized
+    fun recoverRide() {
+        val saved = readArray(pendingFile).firstOrNull()?.let(::decodeRide) ?: return
+        if (loadRides().any { it.startTime == saved.startTime && it.endTime >= saved.endTime }) {
+            pendingFile.delete()
+        } else prependRide(saved)
+    }
+
+    @Synchronized
     fun prependRide(record: RideRecord) {
-        saveRides(listOf(record) + loadRides())
+        val existing = loadRides().filterNot { it.startTime == record.startTime && it.endTime == record.endTime }
+        saveRides(listOf(record) + existing)
+        pendingFile.delete()
     }
 
     @Synchronized
@@ -51,7 +73,7 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun saveSpeeds(records: List<SpeedRecord>) {
         writeArray(speedFile, JSONArray().apply {
-            records.take(MAX_HISTORY).forEach { put(encodeSpeed(it)) }
+            records.forEach { put(encodeSpeed(it)) }
         })
     }
 
@@ -61,7 +83,7 @@ class HistoryStore(context: Context) {
             put("format", BACKUP_FORMAT)
             put("version", BACKUP_VERSION)
             put("category", category)
-            put("appVersion", APP_VERSION)
+            put("appVersion", version)
             put("exportedAt", System.currentTimeMillis())
         }
         when (category) {
@@ -81,24 +103,29 @@ class HistoryStore(context: Context) {
             }
             else -> error("不支持的历史数据类型")
         }
-        return root.toString(2)
+        return root.toString()
     }
 
     @Synchronized
     fun importBackup(expectedCategory: String, content: String): ImportResult {
+        require(content.toByteArray(Charsets.UTF_8).size <= MAX_IMPORT_BYTES) { "备份文件超过 5 MB，已取消导入" }
         val root = JSONObject(content.removePrefix("\uFEFF").trim())
         require(root.optString("format") == BACKUP_FORMAT) { "不是 BMS-HUD 历史备份文件" }
-        require(root.optInt("version", 1) <= BACKUP_VERSION) { "备份版本较新，请升级应用后再导入" }
+        require(root.getInt("version") == BACKUP_VERSION) { "不支持的历史备份版本" }
         val actualCategory = root.optString("category")
+        require(actualCategory in setOf("ride", "speed", "all")) { "备份类别无效" }
         if (expectedCategory != "all") require(actualCategory == expectedCategory) {
             if (expectedCategory == "ride") "请选择骑行历史备份文件" else "请选择测速历史备份文件"
         }
 
         var ridesAdded = 0
         var speedsAdded = 0
+        var newRides: List<RideRecord>? = null
+        var newSpeeds: List<SpeedRecord>? = null
         if (actualCategory == "ride" || actualCategory == "all") {
             val array = if (actualCategory == "all") root.optJSONArray("rides") else root.optJSONArray("records")
-            val imported = decodeRideArray(array)
+            val imported = decodeRideArray(requireNotNull(array) { "缺少骑行记录" })
+            require(imported.size == array.length() && (actualCategory == "all" || root.optInt("recordCount", imported.size) == imported.size)) { "骑行记录不完整" }
             val existing = loadRides()
             val merged = linkedMapOf<String, RideRecord>()
             existing.forEach { merged["${it.startTime}-${it.endTime}"] = it }
@@ -119,11 +146,13 @@ class HistoryStore(context: Context) {
                     }
                 }
             }
-            saveRides(merged.values.sortedByDescending(RideRecord::startTime))
+            require(merged.size <= MAX_HISTORY || ridesAdded == 0) { "合并后共 ${merged.size} 条骑行记录，超过 100 条上限，已取消导入" }
+            newRides = merged.values.sortedByDescending(RideRecord::startTime)
         }
         if (actualCategory == "speed" || actualCategory == "all") {
             val array = if (actualCategory == "all") root.optJSONArray("speeds") else root.optJSONArray("records")
-            val imported = decodeSpeedArray(array)
+            val imported = decodeSpeedArray(requireNotNull(array) { "缺少测速记录" })
+            require(imported.size == array.length()) { "测速记录不完整" }
             val existing = loadSpeeds()
             val merged = linkedMapOf<String, SpeedRecord>()
             existing.forEach { merged[it.id] = it }
@@ -133,26 +162,33 @@ class HistoryStore(context: Context) {
                     speedsAdded += 1
                 }
             }
-            saveSpeeds(merged.values.sortedByDescending(SpeedRecord::startTime))
+            require(merged.size <= MAX_HISTORY || speedsAdded == 0) { "合并后超过 100 条测速记录，已取消导入" }
+            newSpeeds = merged.values.sortedByDescending(SpeedRecord::startTime)
+        }
+        val previousRides = if (newRides != null && newSpeeds != null) loadRides() else null
+        newRides?.let(::saveRides)
+        try {
+            newSpeeds?.let(::saveSpeeds)
+        } catch (failure: Exception) {
+            previousRides?.let(::saveRides)
+            throw failure
         }
         return ImportResult(ridesAdded, speedsAdded)
     }
 
     private fun readArray(file: File): List<JSONObject> {
         if (!file.isFile) return emptyList()
-        return runCatching {
-            val array = JSONArray(file.readText(Charsets.UTF_8))
-            buildList {
-                for (index in 0 until array.length()) array.optJSONObject(index)?.let(::add)
-            }
-        }.getOrDefault(emptyList())
+        val array = JSONArray(file.readText(Charsets.UTF_8))
+        return List(array.length()) { array.getJSONObject(it) }
     }
 
     private fun writeArray(file: File, array: JSONArray) {
         val temporary = File(file.parentFile, "${file.name}.tmp")
-        temporary.writeText(array.toString(), Charsets.UTF_8)
-        if (file.exists() && !file.delete()) error("无法替换历史文件")
-        if (!temporary.renameTo(file)) error("无法保存历史文件")
+        temporary.outputStream().use {
+            it.write(array.toString().toByteArray(Charsets.UTF_8))
+            it.fd.sync()
+        }
+        Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
     private fun encodeRide(record: RideRecord): JSONObject = JSONObject().apply {
@@ -165,6 +201,7 @@ class HistoryStore(context: Context) {
         put("maxPowerW", record.maxPowerW)
         put("averagePowerW", record.averagePowerW)
         put("consumedWh", record.consumedWh)
+        put("energyIncomplete", record.energyIncomplete)
         put("track", JSONArray().apply {
             record.track.forEach { point ->
                 put(JSONArray().apply {
@@ -220,9 +257,15 @@ class HistoryStore(context: Context) {
             maxPowerW = value.optDouble("maxPowerW"),
             averagePowerW = value.optDouble("averagePowerW"),
             consumedWh = value.optDouble("consumedWh"),
+            energyIncomplete = value.optBoolean("energyIncomplete", false),
             track = track,
             telemetry = telemetry,
-        )
+        ).also { ride ->
+            require(ride.endTime >= ride.startTime && ride.ridingDurationMs >= 0)
+            require(listOf(ride.distanceKm, ride.averageSpeedKmh, ride.maxSpeedKmh, ride.averagePowerW,
+                ride.maxPowerW, ride.consumedWh).all { it.isFinite() })
+            require(ride.track.all { it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0 })
+        }
     }.getOrNull()
 
     private fun encodeSpeed(record: SpeedRecord): JSONObject = JSONObject().apply {
@@ -374,10 +417,21 @@ class HistoryStore(context: Context) {
 
     companion object {
         private const val MAX_HISTORY = 100
+        const val MAX_IMPORT_BYTES = 5 * 1024 * 1024
         private const val MAX_TELEMETRY_POINTS = 12_000
         private const val BACKUP_FORMAT = "bms-hud-history-backup"
         private const val BACKUP_VERSION = 1
-        private const val APP_VERSION = "1.1.8"
+        fun readBackup(input: InputStream): String {
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count == -1) break
+                require(bytes.size() + count <= MAX_IMPORT_BYTES) { "备份文件超过 5 MB，已取消导入" }
+                bytes.write(buffer, 0, count)
+            }
+            return bytes.toString("UTF-8")
+        }
         private val HISTORY_TIME_FORMAT = ThreadLocal.withInitial {
             SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         }

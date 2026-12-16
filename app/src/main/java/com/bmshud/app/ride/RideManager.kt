@@ -13,7 +13,7 @@ import kotlin.math.round
 
 data class RideUpdateInput(
     val timestamp: Long = System.currentTimeMillis(),
-    val offlineAt: Long? = null,
+    val controllerMoving: Boolean = false,
     val speedKmh: Double? = null,
     val gpsSpeedKmh: Double? = null,
     val gpsDistance30sMeters: Double? = null,
@@ -48,6 +48,8 @@ class RideManager(
     private var lastActiveAt: Long? = null
     private var powerSampleSum = 0.0
     private var powerSampleCount = 0L
+    private var previousPowerValid = false
+    private var previousSpeedValid = false
     private val startEvidenceSamples = mutableListOf<Sample>()
     private val checkpoints = mutableListOf<Checkpoint>()
     private var lastActiveCheckpoint: Checkpoint? = null
@@ -58,26 +60,28 @@ class RideManager(
 
     fun current(): RideSnapshot = snapshot.copy()
 
+    fun interruptPower() {
+        previousPowerValid = false
+    }
+
+    fun finish(): RideSnapshot {
+        if (snapshot.isRiding) finishRide(lastActiveAt ?: snapshot.lastUpdatedAt, snapshot.lastUpdatedAt)
+        return current()
+    }
+
+    fun pendingRecord(track: List<TrackPoint>): RideRecord? {
+        if (!snapshot.isRiding) return null
+        val active = lastActiveCheckpoint?.snapshot ?: snapshot
+        return record(active, track.filter { it.timestamp <= active.lastUpdatedAt })
+    }
+
     fun update(input: RideUpdateInput): RideSnapshot {
         val timestamp = resolveTimestamp(input.timestamp)
         mergeLatest(input)
-        if (!latest.online) {
-            val offlineAt = (input.offlineAt ?: timestamp).coerceAtMost(timestamp)
-            startEvidenceSamples.clear()
-            startCandidateAt = null
-            lastDecisionAt = null
-            if (snapshot.isRiding) {
-                val endAt = if (stopCandidateAt != null && lastActiveAt != null) min(offlineAt, lastActiveAt!!) else offlineAt
-                finishRide(endAt, timestamp)
-            }
-            stopCandidateAt = null
-            latest = latest.copy(voltageV = 0.0, currentA = 0.0, bmsMetricsAvailable = false)
-            return current()
-        }
 
         val evaluate = shouldEvaluate(timestamp)
         if (!snapshot.isRiding) {
-            if (!latest.startRecognitionEnabled) {
+            if (!latest.online || !latest.startRecognitionEnabled) {
                 startEvidenceSamples.clear()
                 startCandidateAt = null
                 return current()
@@ -99,7 +103,9 @@ class RideManager(
 
     private fun mergeLatest(input: RideUpdateInput) {
         latest = latest.copy(
-            speedKmh = input.speedKmh?.coerceAtLeast(0.0) ?: latest.speedKmh,
+            speedKmh = input.speedKmh?.coerceAtLeast(0.0) ?: 0.0,
+            speedAvailable = input.speedKmh != null,
+            controllerMoving = input.controllerMoving,
             gpsSpeedKmh = input.gpsSpeedKmh?.coerceAtLeast(0.0) ?: latest.gpsSpeedKmh,
             gpsDistance30sMeters = input.gpsDistance30sMeters?.coerceAtLeast(0.0) ?: latest.gpsDistance30sMeters,
             accelerationStdDev = input.accelerationStdDev?.coerceAtLeast(0.0) ?: latest.accelerationStdDev,
@@ -111,7 +117,7 @@ class RideManager(
             online = input.online ?: latest.online,
             startRecognitionEnabled = input.startRecognitionEnabled ?: latest.startRecognitionEnabled,
         )
-        if (!latest.gpsAvailable) latest = latest.copy(speedKmh = 0.0, gpsSpeedKmh = 0.0, gpsDistance30sMeters = 0.0)
+        if (!latest.gpsAvailable) latest = latest.copy(gpsSpeedKmh = 0.0, gpsDistance30sMeters = 0.0)
         if (!latest.accelerationAvailable) latest = latest.copy(accelerationStdDev = 0.0)
         if (!latest.bmsMetricsAvailable) latest = latest.copy(voltageV = 0.0, currentA = 0.0)
     }
@@ -126,6 +132,8 @@ class RideManager(
     private fun captureSample(timestamp: Long) = Sample(
         timestamp = timestamp,
         speedKmh = latest.speedKmh,
+        speedAvailable = latest.speedAvailable,
+        controllerMoving = latest.controllerMoving,
         gpsSpeedKmh = latest.gpsSpeedKmh,
         gpsDistance30sMeters = latest.gpsDistance30sMeters,
         accelerationStdDev = latest.accelerationStdDev,
@@ -141,9 +149,8 @@ class RideManager(
         val gpsDistanceMoved = sample.gpsAvailable && sample.gpsDistance30sMeters > START_GPS_DISTANCE_THRESHOLD_METERS
         val phoneMoving = sample.accelerationAvailable && sample.accelerationStdDev > START_ACCELERATION_STD_DEV_THRESHOLD
         val powered = sample.bmsMetricsAvailable && power(sample) > START_POWER_THRESHOLD_W
-        return (gpsMoving && (powered || phoneMoving)) ||
-            (gpsDistanceMoved && (gpsMoving || powered || phoneMoving)) ||
-            (powered && phoneMoving)
+        val sustainedSpeed = sample.gpsSpeedKmh >= RIDING_GPS_SPEED_KMH && (phoneMoving || gpsDistanceMoved)
+        return sample.controllerMoving || (gpsMoving && (powered || sustainedSpeed)) || (powered && phoneMoving)
     }
 
     private fun detectStart(timestamp: Long, sample: Sample) {
@@ -170,7 +177,9 @@ class RideManager(
             lastUpdatedAt = startTimestamp,
         )
         powerSampleSum = firstPower
-        powerSampleCount = 1
+        powerSampleCount = if (first.bmsMetricsAvailable) 1 else 0
+        previousPowerValid = first.bmsMetricsAvailable
+        previousSpeedValid = first.speedAvailable
         lastSampleAt = startTimestamp
         lastActiveAt = startTimestamp.takeIf { isMovementActive(first) }
         checkpoints.clear()
@@ -195,20 +204,25 @@ class RideManager(
         val deltaMs = timestamp - previous
         if (deltaMs <= 0 || (!force && deltaMs < sampleIntervalMs)) return false
         val speed = sample.speedKmh.coerceAtLeast(0.0)
-        val deltaHours = deltaMs / 3_600_000.0
+        val continuous = deltaMs <= sampleIntervalMs * 3
+        val deltaHours = if (continuous) deltaMs / 3_600_000.0 else 0.0
+        val integratePower = previousPowerValid && sample.bmsMetricsAvailable && continuous
         val power = power(sample)
         val elapsedSamples = floor(deltaMs.toDouble() / sampleIntervalMs).toLong()
         var next = snapshot.copy(
-            distanceKm = snapshot.distanceKm + speed * deltaHours,
+            distanceKm = snapshot.distanceKm + if (previousSpeedValid && sample.speedAvailable) speed * deltaHours else 0.0,
+            energyIncomplete = snapshot.energyIncomplete || !integratePower,
             maxSpeedKmh = max(snapshot.maxSpeedKmh, speed),
             maxPowerW = max(snapshot.maxPowerW, power),
         )
-        if (elapsedSamples > 0) {
+        if (elapsedSamples > 0 && integratePower) {
             powerSampleSum += power * elapsedSamples
             powerSampleCount += elapsedSamples
             next = next.copy(averagePowerW = powerSampleSum / powerSampleCount)
         }
-        if (power > 0) next = next.copy(consumedWh = next.consumedWh + power * deltaHours)
+        if (integratePower && power > 0) next = next.copy(consumedWh = next.consumedWh + power * deltaHours)
+        previousPowerValid = sample.bmsMetricsAvailable
+        previousSpeedValid = sample.speedAvailable
         val duration = max(0, timestamp - start)
         val hours = duration / 3_600_000.0
         snapshot = next.copy(
@@ -224,23 +238,20 @@ class RideManager(
     }
 
     private fun hasStopEvidence(sample: Sample): Boolean {
+        if (isMovementActive(sample)) return false
+        if (!sample.bmsMetricsAvailable || sample.gpsSpeedKmh in STOP_GPS_SPEED_THRESHOLD_KMH..RIDING_GPS_SPEED_KMH) return true
         val gpsStationary = sample.gpsAvailable && sample.gpsSpeedKmh < STOP_GPS_SPEED_THRESHOLD_KMH &&
             sample.gpsDistance30sMeters < STOP_GPS_DISTANCE_THRESHOLD_METERS
         val bmsStationary = sample.bmsMetricsAvailable &&
-            (abs(power(sample)) < STOP_POWER_THRESHOLD_W || abs(sample.currentA) < STOP_CURRENT_THRESHOLD_A)
+            (power(sample) < STOP_POWER_THRESHOLD_W || abs(sample.currentA) < STOP_CURRENT_THRESHOLD_A)
         val phoneStationary = sample.accelerationAvailable && sample.accelerationStdDev < STOP_ACCELERATION_STD_DEV_THRESHOLD
         return (gpsStationary && (bmsStationary || phoneStationary)) ||
-            (!sample.gpsAvailable && bmsStationary && phoneStationary)
+            (!sample.gpsAvailable && bmsStationary) ||
+            (bmsStationary && (phoneStationary || sample.gpsDistance30sMeters < STOP_GPS_DISTANCE_THRESHOLD_METERS))
     }
 
     private fun isMovementActive(sample: Sample): Boolean {
-        val gpsMoving = sample.gpsAvailable && sample.gpsSpeedKmh >= STOP_GPS_SPEED_THRESHOLD_KMH
-        val power = power(sample)
-        val powered = sample.bmsMetricsAvailable && power >= STOP_POWER_THRESHOLD_W
-        val supportedPhoneMovement = sample.accelerationAvailable &&
-            sample.accelerationStdDev > START_ACCELERATION_STD_DEV_THRESHOLD &&
-            ((sample.gpsAvailable && sample.gpsSpeedKmh >= 0.5) || (sample.bmsMetricsAvailable && power >= 20))
-        return gpsMoving || powered || supportedPhoneMovement
+        return vehicleMoving(sample.controllerMoving, sample.gpsSpeedKmh, sample.gpsDistance30sMeters, power(sample))
     }
 
     private fun detectStop(timestamp: Long, sample: Sample) {
@@ -292,25 +303,7 @@ class RideManager(
             lastUpdatedAt = requestedEnd,
         )
         val finalSnapshot = current()
-        // 结束识别可能等待三分钟，曲线只保留回溯后的真实骑行区间。
-        val finalTelemetry = compactTelemetry(
-            telemetrySamples.filter { it.timestamp in start..requestedEnd },
-            MAX_STORED_TELEMETRY_POINTS,
-        )
-        val record = RideRecord(
-            startTime = start,
-            endTime = requestedEnd,
-            ridingDurationMs = duration,
-            distanceKm = roundTo(snapshot.distanceKm, 4),
-            maxSpeedKmh = roundTo(snapshot.maxSpeedKmh, 2),
-            averageSpeedKmh = roundTo(snapshot.averageSpeedKmh, 2),
-            maxPowerW = roundTo(snapshot.maxPowerW, 2),
-            averagePowerW = roundTo(snapshot.averagePowerW, 2),
-            consumedWh = roundTo(snapshot.consumedWh, 3),
-            track = buildTrack(finalSnapshot),
-            telemetry = finalTelemetry,
-        )
-        onRideEnd(finalSnapshot, record)
+        onRideEnd(finalSnapshot, record(finalSnapshot, buildTrack(finalSnapshot)))
         startEvidenceSamples.clear()
         startCandidateAt = null
         stopCandidateAt = null
@@ -322,6 +315,21 @@ class RideManager(
         lastActiveCheckpoint = null
         telemetrySamples.clear()
     }
+
+    private fun record(ride: RideSnapshot, track: List<TrackPoint>) = RideRecord(
+        startTime = requireNotNull(ride.rideStartTime),
+        endTime = ride.lastUpdatedAt,
+        ridingDurationMs = ride.ridingDurationMs,
+        distanceKm = roundTo(ride.distanceKm, 4),
+        maxSpeedKmh = roundTo(ride.maxSpeedKmh, 2),
+        averageSpeedKmh = roundTo(ride.averageSpeedKmh, 2),
+        maxPowerW = roundTo(ride.maxPowerW, 2),
+        averagePowerW = roundTo(ride.averagePowerW, 2),
+        consumedWh = roundTo(ride.consumedWh, 3),
+        energyIncomplete = ride.energyIncomplete,
+        track = track,
+        telemetry = compactTelemetry(telemetrySamples.filter { it.timestamp <= ride.lastUpdatedAt }, MAX_STORED_TELEMETRY_POINTS),
+    )
 
     /** 三项数据在同一个统计 Tick 中落入同一条记录，天然共享时间线。 */
     private fun appendTelemetry(sample: Sample) {
@@ -364,6 +372,8 @@ class RideManager(
     }
 
     private data class LatestInput(
+        val speedAvailable: Boolean = false,
+        val controllerMoving: Boolean = false,
         val speedKmh: Double = 0.0,
         val gpsSpeedKmh: Double = 0.0,
         val gpsDistance30sMeters: Double = 0.0,
@@ -378,6 +388,8 @@ class RideManager(
     )
 
     private data class Sample(
+        val speedAvailable: Boolean,
+        val controllerMoving: Boolean,
         val timestamp: Long,
         val speedKmh: Double,
         val gpsSpeedKmh: Double,
@@ -401,12 +413,18 @@ class RideManager(
     )
 
     companion object {
+        fun vehicleMoving(controllerMoving: Boolean, gpsSpeed: Double, distance30s: Double, powerW: Double) =
+            controllerMoving || powerW >= STOP_POWER_THRESHOLD_W ||
+                (gpsSpeed >= RIDING_GPS_SPEED_KMH && distance30s >= STOP_GPS_DISTANCE_THRESHOLD_METERS) ||
+                (gpsSpeed >= START_GPS_SPEED_THRESHOLD_KMH && powerW >= 20)
+
         private const val DEFAULT_START_HOLD_MS = 8_000L
         private const val DEFAULT_STOP_HOLD_MS = 180_000L
         private const val DEFAULT_SAMPLE_INTERVAL_MS = 1_000L
         private const val START_REQUIRED_RATIO = 0.7
         private const val START_MIN_SPAN_MS = 5_000L
         private const val START_GPS_SPEED_THRESHOLD_KMH = 5.0
+        private const val RIDING_GPS_SPEED_KMH = 9.0
         private const val START_GPS_DISTANCE_THRESHOLD_METERS = 30.0
         private const val START_ACCELERATION_STD_DEV_THRESHOLD = 0.025
         private const val START_POWER_THRESHOLD_W = 100.0

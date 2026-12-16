@@ -17,6 +17,10 @@ fun diagnosticPhaseText(phase: ConnectionPhase): String = when (phase) {
     ConnectionPhase.CONNECTED -> "数据正常"
     ConnectionPhase.RECONNECTING -> "重新连接"
     ConnectionPhase.ERROR -> "发生错误"
+    ConnectionPhase.BLOCKED -> "请检查蓝牙与授权"
+    ConnectionPhase.PAUSED -> "已暂停"
+    ConnectionPhase.WAITING_DEVICE -> "等待设备上线"
+    ConnectionPhase.SLEEPING -> "已休眠"
 }
 
 /** 与小程序保持相同判断顺序，诊断结果仅用于提示，不驱动 BLE 恢复。 */

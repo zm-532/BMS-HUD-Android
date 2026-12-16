@@ -27,6 +27,11 @@ class BmsRuntime(initialSettings: AppSettings) {
     private val mutableState = MutableStateFlow(AppRuntimeState(settings = initialSettings))
     val state: StateFlow<AppRuntimeState> = mutableState.asStateFlow()
 
+    fun loadHistory(rides: List<RideRecord>, speeds: List<SpeedRecord>) = mutableState.update {
+        it.copy(rideHistory = rides, speedHistory = speeds,
+            activeTrack = if (it.ride.isRiding) it.activeTrack else rides.firstOrNull { ride -> ride.track.size >= 2 }?.track.orEmpty())
+    }
+
     fun setServiceRunning(running: Boolean) = mutableState.update { it.copy(serviceRunning = running) }
     fun setConnection(value: ConnectionStatus) = mutableState.update { it.copy(connection = value) }
     fun setDevices(value: List<ScannedDevice>) = mutableState.update { it.copy(devices = value) }

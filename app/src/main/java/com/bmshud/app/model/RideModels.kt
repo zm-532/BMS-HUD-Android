@@ -12,6 +12,7 @@ data class RideSnapshot(
     val averagePowerW: Double = 0.0,
     val consumedWh: Double = 0.0,
     val lastUpdatedAt: Long = 0,
+    val energyIncomplete: Boolean = false,
 )
 
 data class TrackPoint(
@@ -45,6 +46,7 @@ data class RideRecord(
     val consumedWh: Double,
     val track: List<TrackPoint> = emptyList(),
     val telemetry: List<RideTelemetryPoint> = emptyList(),
+    val energyIncomplete: Boolean = false,
 )
 
 data class SpeedRecord(

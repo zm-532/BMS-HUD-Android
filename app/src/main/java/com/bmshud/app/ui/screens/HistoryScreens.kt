@@ -343,7 +343,7 @@ private fun rideMetrics(record: RideRecord): List<MetricItem> = listOf(
     MetricItem("平均速度", formatValue(record.averageSpeedKmh, 1), "km/h"),
     MetricItem("最大功率", formatValue(record.maxPowerW, 0), "W"),
     MetricItem("平均功率", formatValue(record.averagePowerW, 0), "W"),
-    MetricItem("消耗电量", formatValue(record.consumedWh, 2), "Wh"),
+    MetricItem(if (record.energyIncomplete) "耗电（有缺失）" else "消耗电量", formatValue(record.consumedWh, 2), "Wh"),
 )
 
 private fun speedMetrics(record: SpeedRecord): List<MetricItem> = listOf(

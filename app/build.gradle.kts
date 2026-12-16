@@ -11,6 +11,9 @@ val secretsProperties = Properties().apply {
     if (secretsFile.exists()) {
         secretsFile.inputStream().use(::load)
     }
+    getProperty("RELEASE_PROPERTIES")?.let { path ->
+        rootProject.file(path).takeIf { it.isFile }?.inputStream()?.use(::load)
+    }
 }
 
 fun releaseSecret(propertyName: String, environmentName: String): String? =
@@ -42,22 +45,22 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.bmshud.app"
+        applicationId = "com.bmshud.ride"
         minSdk = 26
         targetSdk = 35
-        versionCode = 121
-        versionName = "1.1.9"
+        versionCode = 122
+        versionName = "1.2.0"
         resValue("string", "app_version", versionName!!)
-        resValue("string", "app_build_id", "121-ant-multichannel-lingbo")
+        resValue("string", "app_build_id", "122-ride")
 
         // 地图 Key 仅从本地密钥文件注入，避免写入业务源码。
-        manifestPlaceholders["TENCENT_MAP_KEY"] =
-            secretsProperties.getProperty("TENCENT_MAP_KEY", "")
-        manifestPlaceholders["TENCENT_LOCATION_KEY"] =
-            secretsProperties.getProperty(
-                "TENCENT_LOCATION_KEY",
-                secretsProperties.getProperty("TENCENT_MAP_KEY", ""),
-            )
+        val offline = providers.gradleProperty("rideWithoutMaps").isPresent
+        val mapKey = if (offline) "" else secretsProperties.getProperty("TENCENT_MAP_KEY", "").trim()
+        val locationKey = if (offline) "" else secretsProperties.getProperty("TENCENT_LOCATION_KEY", mapKey).trim()
+        manifestPlaceholders["TENCENT_MAP_KEY"] = mapKey
+        manifestPlaceholders["TENCENT_LOCATION_KEY"] = locationKey
+        resValue("bool", "has_map_key", mapKey.isNotEmpty().toString())
+        resValue("bool", "has_location_key", locationKey.isNotEmpty().toString())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -65,7 +68,7 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = rootProject.file("bms-hud-release.jks")
+            storeFile = rootProject.file(secretsProperties.getProperty("RELEASE_STORE_FILE", "bms-hud-release.jks"))
             storePassword = releaseStorePassword
             keyAlias = "bms-hud"
             keyPassword = releaseKeyPassword
@@ -126,5 +129,6 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

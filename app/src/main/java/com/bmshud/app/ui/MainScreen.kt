@@ -62,6 +62,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.bmshud.app.connection.DeviceRole
+import com.bmshud.app.connection.binding
+import com.bmshud.app.model.ConnectionStatus
+import java.text.SimpleDateFormat
+import java.util.Locale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,6 +108,9 @@ enum class Destination(val label: String, val icon: ImageVector) {
 }
 
 data class AppActions(
+    val retry: (DeviceRole) -> Unit,
+    val changeBinding: (DeviceRole, Boolean?) -> Unit,
+    val stopSession: () -> Unit,
     val startScan: () -> Unit,
     val stopScan: () -> Unit,
     val connect: (ScannedDevice) -> Unit,
@@ -139,6 +150,12 @@ fun MainScreen(
     var detailRideIndex by rememberSaveable { mutableIntStateOf(-1) }
     var deviceTarget by rememberSaveable { mutableStateOf<DeviceTarget?>(null) }
     var showConnectionManager by rememberSaveable { mutableStateOf(false) }
+    var replace by remember { mutableStateOf<Pair<DeviceRole, ScannedDevice>?>(null) }
+    var forget by remember { mutableStateOf<DeviceRole?>(null) }
+    fun select(role: DeviceRole, device: ScannedDevice) {
+        if (role == DeviceRole.BATTERY) actions.connect(device) else actions.connectController(device)
+        deviceTarget = null
+    }
     // 历史页切换到轨迹或曲线时会离开组合，列表状态由上层持有才能在返回时恢复原位置。
     val rideHistoryListState = rememberLazyListState()
 
@@ -192,13 +209,8 @@ fun MainScreen(
                     onConnect = {
                         if (!permissionsGranted) {
                             actions.requestPermissions()
-                        } else if (state.settings.controllerProfile.key.isNotBlank()) {
-                            showConnectionManager = true
-                        } else if (state.connection.connected || state.connection.phase.isBusy()) {
-                            actions.disconnect()
                         } else {
-                            deviceTarget = DeviceTarget.BMS
-                            actions.startScan()
+                            showConnectionManager = true
                         }
                     },
                     onThemeSelect = { theme -> actions.updateSettings(state.settings.copy(theme = theme)) },
@@ -215,6 +227,14 @@ fun MainScreen(
             Column(Modifier.fillMaxSize().padding(padding)) {
                 if (!permissionsGranted) {
                     PermissionBanner(actions.requestPermissions)
+                }
+                if (subpage == Subpage.NONE && destination in listOf(Destination.DASHBOARD, Destination.BATTERY, Destination.CONTROLLER)) {
+                    val stale = listOfNotNull(
+                        state.connection.staleLabel("电池").takeUnless { destination == Destination.CONTROLLER },
+                        state.controllerConnection.staleLabel("控制器").takeUnless { destination == Destination.BATTERY },
+                    )
+                    if (stale.isNotEmpty()) Text(stale.joinToString("  ·  "), fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 12.dp))
                 }
                 Box(Modifier.fillMaxSize()) {
                     when (subpage) {
@@ -262,8 +282,8 @@ fun MainScreen(
                         )
                         Subpage.NONE -> when (destination) {
                             Destination.DASHBOARD -> DashboardScreen(state, landscape)
-                            Destination.CONTROLLER -> ControllerScreen(state, landscape)
-                            Destination.BATTERY -> BatteryScreen(state, landscape)
+                            Destination.CONTROLLER -> ControllerScreen(state, landscape, Modifier.dimOld(state.controllerConnection))
+                            Destination.BATTERY -> BatteryScreen(state, landscape, Modifier.dimOld(state.connection))
                             Destination.RIDE -> RideScreen(state, landscape, onOpenHistory = { subpage = Subpage.RIDE_HISTORY })
                             Destination.SPEED -> SpeedScreen(
                                 state,
@@ -276,6 +296,7 @@ fun MainScreen(
                                 },
                             )
                             Destination.SETTINGS -> SettingsScreen(
+                                onAutoConnect = actions.changeBinding,
                                 state = state,
                                 landscape = landscape,
                                 onChange = actions.updateSettings,
@@ -301,31 +322,36 @@ fun MainScreen(
                 },
                 onRefresh = if (target == DeviceTarget.BMS) actions.startScan else actions.startControllerScan,
                 onSelect = {
-                    if (target == DeviceTarget.BMS) actions.connect(it) else actions.connectController(it)
-                    deviceTarget = null
+                    val role = if (target == DeviceTarget.BMS) DeviceRole.BATTERY else DeviceRole.CONTROLLER
+                    val binding = state.settings.binding(role)
+                    if (binding.address.isNotBlank() && !binding.matches(it.address)) replace = role to it
+                    else select(role, it)
                 },
             )
+        }
+        replace?.let { (role, device) ->
+            AlertDialog(onDismissRequest = { replace = null }, title = { Text("更换绑定设备？") },
+                text = { Text("原设备 ${state.settings.binding(role).address}\n新设备 ${device.name} · ${device.address}\n收到有效数据后才会更换绑定。") },
+                confirmButton = { TextButton(onClick = { replace = null; select(role, device) }) { Text("确认连接") } },
+                dismissButton = { TextButton(onClick = { replace = null }) { Text("取消") } })
+        }
+        forget?.let { role ->
+            AlertDialog(onDismissRequest = { forget = null }, title = { Text("忘记 ${state.settings.binding(role).name}？") },
+                text = { Text("将断开并清除该设备的绑定和自动连接设置，保留历史行程。") },
+                confirmButton = { TextButton(onClick = { actions.changeBinding(role, null); forget = null }) { Text("忘记设备") } },
+                dismissButton = { TextButton(onClick = { forget = null }) { Text("取消") } })
         }
         if (showConnectionManager) {
             ConnectionManagerDialog(
                 state = state,
                 landscape = landscape,
                 onDismiss = { showConnectionManager = false },
-                onBms = {
-                    if (state.connection.connected || state.connection.phase.isBusy()) actions.disconnect()
-                    else {
-                        deviceTarget = DeviceTarget.BMS
-                        actions.startScan()
-                    }
-                    showConnectionManager = false
-                },
-                onController = {
-                    if (state.controllerConnection.connected || state.controllerConnection.phase.isBusy()) {
-                        actions.disconnectController()
-                    } else {
-                        deviceTarget = DeviceTarget.CONTROLLER
-                        actions.startControllerScan()
-                    }
+                actions = actions,
+                onForget = { forget = it; showConnectionManager = false },
+                onSelect = { role ->
+                    val battery = role == DeviceRole.BATTERY
+                    deviceTarget = if (battery) DeviceTarget.BMS else DeviceTarget.CONTROLLER
+                    if (battery) actions.startScan() else actions.startControllerScan()
                     showConnectionManager = false
                 },
             )
@@ -349,8 +375,6 @@ private fun AppTopBar(
     val bmsBusy = state.connection.phase.isBusy()
     val controllerBusy = state.controllerConnection.phase.isBusy()
     val anyBusy = bmsBusy || controllerBusy
-    val anyConnected = state.connection.connected || state.controllerConnection.connected
-    val hasController = state.settings.controllerProfile.key.isNotBlank()
     // 默认渐变和自定义壁纸都覆盖整个页面，顶部栏保持透明。
     Surface(color = Color.Transparent) {
         Row(
@@ -368,16 +392,16 @@ private fun AppTopBar(
             Column(modifier = Modifier.width(if (landscape) 118.dp else 150.dp)) {
                 ConnectionStatusLine(
                     name = state.controllerConnection.deviceName.ifBlank { "未连接控制" },
-                    status = state.controllerConnection.message,
-                    connected = state.controllerConnection.connected,
+                    status = state.controllerConnection.shortStatus(),
+                    connected = state.controllerConnection.phase == ConnectionPhase.CONNECTED && !state.controllerConnection.stale,
                     busy = controllerBusy,
                     light = light,
                     landscape = landscape,
                 )
                 ConnectionStatusLine(
                     name = state.connection.deviceName.ifBlank { "未连接电池" },
-                    status = state.connection.message,
-                    connected = state.connection.connected,
+                    status = state.connection.shortStatus(),
+                    connected = state.connection.phase == ConnectionPhase.CONNECTED && !state.connection.stale,
                     busy = bmsBusy,
                     light = light,
                     landscape = landscape,
@@ -498,24 +522,14 @@ private fun AppTopBar(
                     .clickable(onClick = onConnect),
                 color = when {
                     anyBusy -> Color(0xFFFFB21A)
-                    anyConnected && !hasController -> Color.Transparent
                     else -> colors.primary
                 },
-                contentColor = when {
-                    anyConnected && !hasController -> colors.primary
-                    else -> colors.onPrimary
-                },
-                border = BorderStroke(1.dp, if (anyConnected && !hasController) colors.primary else Color.Transparent),
+                contentColor = colors.onPrimary,
                 shape = CircleShape,
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Text(
-                        when {
-                            hasController -> "管理"
-                            anyBusy -> "停止"
-                            state.connection.connected -> "断开"
-                            else -> "连接"
-                        },
+                        "管理",
                         fontSize = if (landscape) 12.sp else 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                     )
@@ -549,7 +563,7 @@ private fun ConnectionStatusLine(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             softWrap = false,
-            modifier = Modifier.widthIn(max = if (landscape) 74.dp else 90.dp),
+            modifier = Modifier.widthIn(max = if (landscape) 50.dp else 68.dp),
         )
         Box(
             Modifier.padding(start = 3.dp).size(6.dp).background(
@@ -568,7 +582,7 @@ private fun ConnectionStatusLine(
             lineHeight = if (landscape) 10.sp else 9.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 3.dp).widthIn(max = if (landscape) 58.dp else 48.dp),
+            modifier = Modifier.padding(start = 3.dp).weight(1f),
         )
     }
 }
@@ -776,8 +790,9 @@ private fun ConnectionManagerDialog(
     state: AppRuntimeState,
     landscape: Boolean,
     onDismiss: () -> Unit,
-    onBms: () -> Unit,
-    onController: () -> Unit,
+    actions: AppActions,
+    onForget: (DeviceRole) -> Unit,
+    onSelect: (DeviceRole) -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -787,7 +802,7 @@ private fun ConnectionManagerDialog(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             shape = MaterialTheme.shapes.large,
         ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "蓝牙连接",
                     color = MaterialTheme.colorScheme.primary,
@@ -795,19 +810,40 @@ private fun ConnectionManagerDialog(
                     fontWeight = FontWeight.Black,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                ConnectionManagerRow(
-                    label = "电池",
-                    name = state.connection.deviceName.ifBlank { "未连接电池" },
-                    connection = state.connection,
-                    onClick = onBms,
-                )
-                ConnectionManagerRow(
-                    label = "控制器",
-                    name = state.controllerConnection.deviceName.ifBlank { "未连接控制" },
-                    connection = state.controllerConnection,
-                    onClick = onController,
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                DeviceRole.entries.forEach { role ->
+                    val battery = role == DeviceRole.BATTERY
+                    val binding = state.settings.binding(role)
+                    val status = if (battery) state.connection else state.controllerConnection
+                    val bound = binding.address.isNotBlank()
+                    val busy = status.connected || status.phase.isBusy() && status.phase != ConnectionPhase.RECONNECTING
+                    val enabled = battery || state.settings.controllerProfile.key.isNotEmpty()
+                    if (enabled) {
+                        ConnectionManagerRow(
+                            label = if (battery) "电池" else "控制器",
+                            name = binding.name.ifBlank { if (battery) state.settings.profile.displayName else state.settings.controllerProfile.displayName },
+                            connection = status,
+                            button = if (busy) "断开本次连接" else if (bound) "立即重连" else "选择设备",
+                            onClick = {
+                                when {
+                                    busy && battery -> actions.disconnect()
+                                    busy -> actions.disconnectController()
+                                    bound -> actions.retry(role)
+                                    else -> onSelect(role)
+                                }
+                            },
+                        )
+                    } else Text("在设置里选择控制器协议后即可绑定")
+                    if (bound) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        if (enabled && !busy) TextButton(onClick = { onSelect(role) }) { Text("重新绑定") }
+                        if (status.phase in listOf(ConnectionPhase.WAITING_DEVICE, ConnectionPhase.RECONNECTING)) {
+                            TextButton(onClick = if (battery) actions.disconnect else actions.disconnectController) { Text("暂停") }
+                        }
+                        TextButton(onClick = { onForget(role) }) { Text("忘记设备") }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (state.serviceRunning) TextButton(onClick = { actions.stopSession(); onDismiss() }) { Text("结束本次使用") }
                     HudPillButton("关闭", onDismiss, outlined = true)
                 }
             }
@@ -817,6 +853,7 @@ private fun ConnectionManagerDialog(
 
 @Composable
 private fun ConnectionManagerRow(
+    button: String,
     label: String,
     name: String,
     connection: com.bmshud.app.model.ConnectionStatus,
@@ -850,17 +887,31 @@ private fun ConnectionManagerRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         HudPillButton(
-            text = if (connection.connected || connection.phase.isBusy()) "断开" else "连接",
+            text = button,
             onClick = onClick,
             outlined = connection.connected || connection.phase.isBusy(),
             height = 30.dp,
         )
     }
+}
+
+private fun ConnectionStatus.shortStatus() = when {
+    phase == ConnectionPhase.CONNECTED && stale -> "数据过期"
+    phase == ConnectionPhase.RECONNECTING && reconnectAttempt > 0 -> "重连 $reconnectAttempt/6"
+    phase == ConnectionPhase.SLEEPING -> message.substringBefore(" · ")
+    else -> message
+}
+
+private fun Modifier.dimOld(status: ConnectionStatus) = alpha(if (status.stale) 0.45f else 1f)
+
+private fun ConnectionStatus.staleLabel(name: String): String? {
+    if (!stale) return null
+    return "$name 最后更新 ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(java.util.Date(lastDataAt))}"
 }
 
 private fun ConnectionPhase.isBusy(): Boolean = this in listOf(

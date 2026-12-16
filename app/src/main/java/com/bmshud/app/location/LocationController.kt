@@ -96,7 +96,7 @@ class LocationController(
         stopUpdatesForRestart()
 
         // 腾讯定位负责 Wi-Fi、基站和 GPS 融合，坐标统一为腾讯地图使用的 GCJ-02。
-        val tencentStarted = startTencentLocation(now)
+        val tencentStarted = appContext.resources.getBoolean(com.bmshud.app.R.bool.has_location_key) && startTencentLocation(now)
         val nativeStarted = startNativeLocation()
         started = tencentStarted || nativeStarted
         if (started) {

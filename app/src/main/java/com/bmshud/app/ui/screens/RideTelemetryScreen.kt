@@ -390,7 +390,7 @@ private fun CombinedTelemetryPlot(
             val path = Path()
             points.forEachIndexed { index, point ->
                 val position = Offset(x(point.timestamp), y(point, metric))
-                if (index == 0) path.moveTo(position.x, position.y) else path.lineTo(position.x, position.y)
+                if (points.startsSegment(index)) path.moveTo(position.x, position.y) else path.lineTo(position.x, position.y)
             }
             drawPath(path, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
@@ -461,7 +461,7 @@ private fun TelemetryLinePlot(
         val path = Path()
         points.forEachIndexed { index, point ->
             val position = Offset(x(point.timestamp), y(metric.value(point)))
-            if (index == 0) path.moveTo(position.x, position.y) else path.lineTo(position.x, position.y)
+            if (points.startsSegment(index)) path.moveTo(position.x, position.y) else path.lineTo(position.x, position.y)
         }
         drawPath(path, color, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
         selectedTimestamp?.let { timestamp ->
@@ -619,6 +619,12 @@ private fun nearestTelemetryPoint(points: List<RideTelemetryPoint>, timestamp: L
     val previous = points[lower - 1]
     val next = points[lower]
     return if (timestamp - previous.timestamp <= next.timestamp - timestamp) previous else next
+}
+
+private fun List<RideTelemetryPoint>.startsSegment(index: Int): Boolean {
+    if (index == 0) return true
+    val interval = (last().timestamp - first().timestamp) / (size - 1)
+    return this[index].timestamp - this[index - 1].timestamp > max(5_000L, 3 * interval)
 }
 
 private fun downsampleTelemetry(points: List<RideTelemetryPoint>, maximum: Int): List<RideTelemetryPoint> {

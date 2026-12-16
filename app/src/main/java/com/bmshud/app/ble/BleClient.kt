@@ -46,9 +46,6 @@ class BleClient(
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
     private val adapter: BluetoothAdapter? get() = bluetoothManager?.adapter
     private var scannerCallback: ScanCallback? = null
-    private var rssiProbeCallback: ScanCallback? = null
-    private var rssiProbeTimeout: Runnable? = null
-    private var rssiProbeResult: ((rssi: Int?, scanErrorCode: Int?) -> Unit)? = null
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var channel: GattChannel? = null
     @Volatile var connectionGeneration: Long = 0
@@ -78,7 +75,6 @@ class BleClient(
             mainHandler.post { startScan(namePrefix) }
             return
         }
-        cancelRssiProbe()
         if (!hasPermissions()) {
             listener.onError("请先允许附近设备和定位权限")
             return
@@ -104,11 +100,13 @@ class BleClient(
             }
         }
         scannerCallback = callback
-        scanner.startScan(
-            null,
-            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-            callback,
-        )
+        runCatching {
+            scanner.startScan(
+                null,
+                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                callback,
+            )
+        }.onFailure { listener.onError("蓝牙扫描不可用，请检查权限和蓝牙开关") }
     }
 
     @SuppressLint("MissingPermission")
@@ -128,7 +126,6 @@ class BleClient(
             mainHandler.post { connect(address, profile, antChannel) }
             return
         }
-        cancelRssiProbe()
         if (!hasPermissions()) {
             listener.onError("请先允许附近设备和定位权限")
             return
@@ -148,7 +145,7 @@ class BleClient(
             return
         }
         listener.onConnectionState("正在连接", false)
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = runCatching { device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE) }.getOrNull()
         if (gatt == null) listener.onError("无法建立蓝牙连接")
     }
 
@@ -158,7 +155,6 @@ class BleClient(
             mainHandler.post { connect(address, profile) }
             return
         }
-        cancelRssiProbe()
         if (!hasPermissions()) {
             listener.onError("请先允许附近设备和定位权限")
             return
@@ -177,23 +173,8 @@ class BleClient(
             return
         }
         listener.onConnectionState("正在连接", false)
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = runCatching { device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE) }.getOrNull()
         if (gatt == null) listener.onError("无法建立蓝牙连接")
-    }
-
-    @SuppressLint("MissingPermission")
-    fun disconnect() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post(::disconnect)
-            return
-        }
-        stopScan()
-        cancelRssiProbe()
-        val target = gatt
-        runCatching { target?.disconnect() }
-        mainHandler.postDelayed({
-            if (this.gatt === target) closeGatt() else runCatching { target?.close() }
-        }, 400)
     }
 
     fun write(value: ByteArray) {
@@ -263,66 +244,6 @@ class BleClient(
         runCatching { gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
     }
 
-    /**
-     * 重连前短暂扫描目标设备，只用于记录设备是否仍可见及 RSSI，不参与重连决策。
-     */
-    @SuppressLint("MissingPermission")
-    fun probeRssi(
-        address: String,
-        timeoutMs: Long,
-        onResult: (rssi: Int?, scanErrorCode: Int?) -> Unit,
-    ) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { probeRssi(address, timeoutMs, onResult) }
-            return
-        }
-        cancelRssiProbe()
-        if (!hasPermissions() || !isBluetoothEnabled() || address.isBlank()) {
-            onResult(null, ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
-            return
-        }
-        val scanner = adapter?.bluetoothLeScanner
-        if (scanner == null) {
-            onResult(null, ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
-            return
-        }
-        val targetAddress = address.trim()
-        val callback = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                if (result.device.address.equals(targetAddress, ignoreCase = true)) {
-                    finishRssiProbe(result.rssi, null)
-                }
-            }
-
-            override fun onBatchScanResults(results: MutableList<ScanResult>) {
-                results.firstOrNull { it.device.address.equals(targetAddress, ignoreCase = true) }
-                    ?.let { finishRssiProbe(it.rssi, null) }
-            }
-
-            override fun onScanFailed(errorCode: Int) {
-                finishRssiProbe(null, errorCode)
-            }
-        }
-        val timeout = Runnable { finishRssiProbe(null, null) }
-        rssiProbeCallback = callback
-        rssiProbeTimeout = timeout
-        rssiProbeResult = onResult
-        val started = runCatching {
-            scanner.startScan(
-                null,
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
-                callback,
-            )
-        }.isSuccess
-        if (!started) {
-            finishRssiProbe(null, ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
-            return
-        }
-        // 某些系统会同步回调扫描失败，避免遗留一个已失效的超时任务。
-        if (rssiProbeCallback !== callback) return
-        mainHandler.postDelayed(timeout, timeoutMs.coerceAtLeast(MIN_RSSI_PROBE_MS))
-    }
-
     @SuppressLint("MissingPermission")
     fun close() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -330,7 +251,6 @@ class BleClient(
             return
         }
         stopScan()
-        cancelRssiProbe()
         runCatching { gatt?.disconnect() }
         closeGatt()
     }
@@ -594,36 +514,6 @@ class BleClient(
         writeInFlight?.let { listener.onWrite(false, it.value, message) }
         writeInFlight = null
         writeQueue.clear()
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun finishRssiProbe(rssi: Int?, scanErrorCode: Int?) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { finishRssiProbe(rssi, scanErrorCode) }
-            return
-        }
-        val callback = rssiProbeCallback ?: return
-        val result = rssiProbeResult
-        rssiProbeTimeout?.let(mainHandler::removeCallbacks)
-        rssiProbeCallback = null
-        rssiProbeTimeout = null
-        rssiProbeResult = null
-        runCatching { adapter?.bluetoothLeScanner?.stopScan(callback) }
-        result?.invoke(rssi, scanErrorCode)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun cancelRssiProbe() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post(::cancelRssiProbe)
-            return
-        }
-        val callback = rssiProbeCallback
-        rssiProbeTimeout?.let(mainHandler::removeCallbacks)
-        rssiProbeCallback = null
-        rssiProbeTimeout = null
-        rssiProbeResult = null
-        if (callback != null) runCatching { adapter?.bluetoothLeScanner?.stopScan(callback) }
     }
 
     @SuppressLint("MissingPermission")

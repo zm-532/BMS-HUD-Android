@@ -27,6 +27,23 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import com.bmshud.app.connection.DeviceRole
+import com.bmshud.app.connection.DeviceBinding
+import com.bmshud.app.connection.binding
+import com.bmshud.app.connection.canRestore
+import com.bmshud.app.connection.withBinding
+import com.bmshud.app.data.HistoryStore
+import com.bmshud.app.data.HistoryStore.Companion.MAX_IMPORT_BYTES
+import com.bmshud.app.model.ConnectionStatus
+import com.bmshud.app.model.ConnectionPhase
+import com.bmshud.app.model.BmsMetrics
+import com.bmshud.app.model.ControllerMetrics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import com.bmshud.app.model.AppSettings
 import com.bmshud.app.model.ScannedDevice
 import com.bmshud.app.diagnostics.buildBleDiagnosticsReport
@@ -44,12 +61,13 @@ class MainActivity : ComponentActivity() {
     private var permissionsGranted by mutableStateOf(false)
     private var pendingExportCategory = "all"
     private var pendingImportCategory = "all"
+    private var entered = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         permissionsGranted = hasEssentialPermissions()
-        if (permissionsGranted) BmsForegroundService.start(this)
+        if (permissionsGranted) enterOnce()
         else toast("需要蓝牙和定位权限才能采集数据")
     }
 
@@ -57,14 +75,17 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri == null) return@registerForActivityResult
-        runCatching {
-            contentResolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use {
-                it.write(app.historyStore.exportBackup(pendingExportCategory))
-            } ?: error("无法写入所选文件")
-        }.onSuccess {
-            toast("历史数据已导出")
-        }.onFailure {
-            toast(it.message ?: "导出失败")
+        val category = pendingExportCategory
+        lifecycleScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val data = app.historyStore.exportBackup(category).toByteArray(Charsets.UTF_8)
+                    contentResolver.openOutputStream(uri, "wt")?.use { it.write(data) } ?: error("无法写入所选文件")
+                    data.size
+                }
+            }.onSuccess { size ->
+                toast(if (size > MAX_IMPORT_BYTES) "已导出，文件超过 5 MB 导入上限" else "历史数据已导出")
+            }.onFailure { toast(it.message ?: "导出失败") }
         }
     }
 
@@ -72,15 +93,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@registerForActivityResult
-        runCatching {
-            val content = readText(uri)
-            app.historyStore.importBackup(pendingImportCategory, content)
-        }.onSuccess { result ->
-            app.runtime.setRideHistory(app.historyStore.loadRides())
-            app.runtime.setSpeedHistory(app.historyStore.loadSpeeds())
-            toast("已导入骑行 ${result.ridesAdded} 条、测速 ${result.speedsAdded} 条")
-        }.onFailure {
-            toast(it.message ?: "导入失败")
+        val category = pendingImportCategory
+        lifecycleScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val result = app.historyStore.importBackup(category, readText(uri))
+                    app.runtime.setRideHistory(app.historyStore.loadRides())
+                    app.runtime.setSpeedHistory(app.historyStore.loadSpeeds())
+                    result
+                }
+            }.onSuccess { result ->
+                toast("已导入骑行 ${result.ridesAdded} 条、测速 ${result.speedsAdded} 条")
+            }.onFailure { toast(it.message ?: "导入失败") }
         }
     }
 
@@ -90,11 +114,25 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         updateStatusBarVisibility()
         permissionsGranted = hasEssentialPermissions()
+        val initial = app.runtime.state.value
+        val coldRestore = permissionsGranted && !initial.serviceRunning &&
+            initial.connection.phase != ConnectionPhase.SLEEPING && DeviceRole.entries.any(initial.settings::canRestore)
         if (permissionsGranted) {
-            BmsForegroundService.start(this)
+            entered = true
+            if (savedInstanceState == null || !initial.serviceRunning && initial.connection.phase != ConnectionPhase.SLEEPING) {
+                BmsForegroundService.start(this)
+            }
             requestNotificationPermissionIfNeeded()
         } else requestRuntimePermissions()
 
+        // 冷启动优先让主线程处理两路 GATT 请求，避免首帧布局阻塞连接。
+        if (coldRestore) lifecycleScope.launch {
+            withTimeoutOrNull(650L) { app.runtime.state.first { it.serviceRunning } }
+            showDashboard()
+        } else showDashboard()
+    }
+
+    private fun showDashboard() {
         setContent {
             val state by app.runtime.state.collectAsStateWithLifecycle()
             val configuration = LocalConfiguration.current
@@ -140,8 +178,24 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         updateStatusBarVisibility()
         permissionsGranted = hasEssentialPermissions()
-        // 用户可能在系统设置中补授权或重新开启定位，返回前台时让服务幂等重试定位监听。
-        if (permissionsGranted) BmsForegroundService.start(this)
+        if (permissionsGranted) enterOnce() else entered = false
+    }
+
+    private fun enterOnce() {
+        if (entered || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
+        entered = true
+        BmsForegroundService.start(this)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // 快速按 Home 再打开时，系统可能只回调 onPause/onResume。
+        entered = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && getSystemService(android.os.PowerManager::class.java).isInteractive) entered = false
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -155,19 +209,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildActions() = AppActions(
-        startScan = { BmsForegroundService.send(this, BmsForegroundService.ACTION_START_SCAN) },
-        stopScan = { BmsForegroundService.send(this, BmsForegroundService.ACTION_STOP_SCAN) },
+        retry = { role ->
+            if (!hasEssentialPermissions()) requestRuntimePermissions()
+            else BmsForegroundService.send(this, if (role == DeviceRole.BATTERY) BmsForegroundService.ACTION_RETRY
+                else BmsForegroundService.ACTION_RETRY_CONTROLLER)
+        },
+        stopSession = { sendIfRunning(BmsForegroundService.ACTION_STOP_SERVICE) },
+        changeBinding = { role, enabled ->
+            app.changeSettings { current ->
+                val binding = if (enabled == null) DeviceBinding("", "", false) else current.binding(role).copy(enabled = enabled)
+                current.withBinding(role, binding)
+            }
+            if (enabled == null && !app.runtime.state.value.serviceRunning) {
+                if (role == DeviceRole.BATTERY) {
+                    app.runtime.setConnection(ConnectionStatus())
+                    app.runtime.setMetrics(BmsMetrics())
+                } else {
+                    app.runtime.setControllerConnection(ConnectionStatus())
+                    app.runtime.setControllerMetrics(ControllerMetrics())
+                }
+            }
+            sendIfRunning(BmsForegroundService.ACTION_SETTINGS_CHANGED)
+        },
+        startScan = { startScan(BmsForegroundService.ACTION_START_SCAN) },
+        stopScan = { sendIfRunning(BmsForegroundService.ACTION_STOP_SCAN) },
         connect = ::connectDevice,
-        disconnect = { BmsForegroundService.send(this, BmsForegroundService.ACTION_DISCONNECT) },
+        disconnect = { sendIfRunning(BmsForegroundService.ACTION_DISCONNECT) },
         startControllerScan = {
-            BmsForegroundService.send(this, BmsForegroundService.ACTION_START_CONTROLLER_SCAN)
+            startScan(BmsForegroundService.ACTION_START_CONTROLLER_SCAN)
         },
         stopControllerScan = {
-            BmsForegroundService.send(this, BmsForegroundService.ACTION_STOP_CONTROLLER_SCAN)
+            sendIfRunning(BmsForegroundService.ACTION_STOP_CONTROLLER_SCAN)
         },
         connectController = ::connectControllerDevice,
         disconnectController = {
-            BmsForegroundService.send(this, BmsForegroundService.ACTION_DISCONNECT_CONTROLLER)
+            sendIfRunning(BmsForegroundService.ACTION_DISCONNECT_CONTROLLER)
         },
         updateSettings = ::updateSettings,
         toggleSpeed = { name ->
@@ -201,7 +277,7 @@ class MainActivity : ComponentActivity() {
         copyDiagnostics = ::copyDiagnostics,
         clearDiagnostics = {
             app.crashRecorder.clear()
-            BmsForegroundService.send(this, BmsForegroundService.ACTION_CLEAR_DIAGNOSTICS)
+            sendIfRunning(BmsForegroundService.ACTION_CLEAR_DIAGNOSTICS)
             toast("诊断已清空")
         },
         exportHistory = ::exportHistory,
@@ -236,11 +312,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateSettings(settings: AppSettings) {
-        app.preferences.save(settings)
-        app.runtime.setSettings(settings)
-        if (app.runtime.state.value.serviceRunning) {
-            BmsForegroundService.send(this, BmsForegroundService.ACTION_SETTINGS_CHANGED)
+        app.changeSettings { current ->
+            DeviceRole.entries.fold(settings) { updated, role -> updated.withBinding(role, current.binding(role)) }
         }
+        sendIfRunning(BmsForegroundService.ACTION_SETTINGS_CHANGED)
+    }
+
+    private fun sendIfRunning(action: String) {
+        if (app.runtime.state.value.serviceRunning) BmsForegroundService.send(this, action)
+    }
+
+    private fun startScan(action: String) {
+        if (hasEssentialPermissions()) BmsForegroundService.send(this, action) else requestRuntimePermissions()
     }
 
     private fun copyDiagnostics(target: String) {
@@ -313,7 +396,7 @@ class MainActivity : ComponentActivity() {
         descriptor.use {
             if (it.length > MAX_IMPORT_BYTES) error("备份文件超过 5 MB")
         }
-        return contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        return contentResolver.openInputStream(uri)?.use { HistoryStore.readBackup(it) }
             ?: error("无法读取所选文件")
     }
 
@@ -327,7 +410,7 @@ class MainActivity : ComponentActivity() {
         }
         if (missing.isEmpty()) {
             permissionsGranted = true
-            BmsForegroundService.start(this)
+            enterOnce()
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
@@ -356,7 +439,4 @@ class MainActivity : ComponentActivity() {
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
-    companion object {
-        private const val MAX_IMPORT_BYTES = 5L * 1024 * 1024
-    }
 }

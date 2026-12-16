@@ -1,5 +1,8 @@
 package com.bmshud.app.ui.screens
 
+import com.bmshud.app.connection.DeviceRole
+import com.bmshud.app.connection.binding
+
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -85,6 +88,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     state: AppRuntimeState,
+    onAutoConnect: (DeviceRole, Boolean?) -> Unit,
     landscape: Boolean,
     onChange: (AppSettings) -> Unit,
     onClearLogs: () -> Unit,
@@ -436,29 +440,7 @@ fun SettingsScreen(
                         )
                     }
                     SettingsDivider()
-                    SettingControlRow("启动时恢复上次连接", true) {
-                        Switch(
-                            checked = settings.resumeConnection || settings.resumeControllerConnection,
-                            onCheckedChange = {
-                                onChange(
-                                    settings.copy(
-                                        resumeConnection = it,
-                                        resumeControllerConnection = it,
-                                    ),
-                                )
-                            },
-                        )
-                    }
-                    if (settings.lastDeviceName.isNotBlank()) {
-                        SettingControlRow("上次电池", true) {
-                            LastDeviceName(settings.lastDeviceName, landscape = true)
-                        }
-                    }
-                    if (settings.controllerLastDeviceName.isNotBlank()) {
-                        SettingControlRow("上次控制器", true) {
-                            LastDeviceName(settings.controllerLastDeviceName, landscape = true)
-                        }
-                    }
+                    AutoConnectControls(state, true, onAutoConnect)
                 }
                 SettingsCard(title = "自定义壁纸", landscape = true) {
                     WallpaperControls(
@@ -568,29 +550,7 @@ fun SettingsScreen(
                         )
                     }
                     SettingsDivider()
-                    SettingControlRow("启动时恢复上次连接", false) {
-                        Switch(
-                            checked = settings.resumeConnection || settings.resumeControllerConnection,
-                            onCheckedChange = {
-                                onChange(
-                                    settings.copy(
-                                        resumeConnection = it,
-                                        resumeControllerConnection = it,
-                                    ),
-                                )
-                            },
-                        )
-                    }
-                    if (settings.lastDeviceName.isNotBlank()) {
-                        SettingControlRow("上次电池", false) {
-                            LastDeviceName(settings.lastDeviceName, landscape = false)
-                        }
-                    }
-                    if (settings.controllerLastDeviceName.isNotBlank()) {
-                        SettingControlRow("上次控制器", false) {
-                            LastDeviceName(settings.controllerLastDeviceName, landscape = false)
-                        }
-                    }
+                    AutoConnectControls(state, false, onAutoConnect)
                 }
                 SettingsCard(title = "自定义壁纸", landscape = false) {
                     WallpaperControls(
@@ -627,7 +587,7 @@ fun SettingsScreen(
             // 原生应用专有入口始终位于设置页末尾。
             SettingsCard(title = "后台运行", landscape = landscape, modifier = Modifier.padding(bottom = 18.dp)) {
                 Text(
-                    "切到后台后，通知栏中的 BMS-HUD 服务会继续接收蓝牙和 GPS 数据。强制停止应用会结束采集。",
+                    "后台采集将在确认停车满 10 分钟后休眠。打开应用可恢复自动连接，也可在管理或通知栏中结束本次使用。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
@@ -1309,6 +1269,26 @@ private fun SettingControlRow(label: String, landscape: Boolean, control: @Compo
             modifier = Modifier.weight(1f).padding(end = 10.dp),
         )
         control()
+    }
+}
+
+@Composable
+private fun AutoConnectControls(state: AppRuntimeState, landscape: Boolean, onChange: (DeviceRole, Boolean?) -> Unit) {
+    DeviceRole.entries.forEach { role ->
+        val battery = role == DeviceRole.BATTERY
+        val name = when {
+            battery -> state.settings.profile.displayName
+            state.settings.controllerProfile.key.isBlank() -> "控制器"
+            else -> state.settings.controllerProfile.displayName
+        }
+        val binding = state.settings.binding(role)
+        val status = if (battery) state.connection else state.controllerConnection
+        SettingControlRow("${name}自动连接", landscape) {
+            Switch(checked = binding.enabled, enabled = binding.address.isNotBlank(), onCheckedChange = { onChange(role, it) })
+        }
+        SettingControlRow(if (battery) "电池" else "控制器", landscape) {
+            LastDeviceName(if (binding.address.isBlank()) "尚未绑定" else "${binding.name} · ${status.message}", landscape)
+        }
     }
 }
 

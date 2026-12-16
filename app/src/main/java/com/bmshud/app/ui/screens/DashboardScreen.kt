@@ -40,7 +40,8 @@ import com.bmshud.app.ui.formatValue
 
 @Composable
 fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifier = Modifier) {
-    val metrics = state.metrics
+    val metrics = if (state.connection.stale) state.metrics.copy(powerW = null, soc = null, capacityAh = null,
+        nominalCapacityAh = null, remainingAh = null) else state.metrics
     val settings = state.settings
     val capacity = metrics.nominalCapacityAh ?: metrics.capacityAh
     val remaining = metrics.remainingAh ?: if (capacity != null && metrics.soc != null) capacity * metrics.soc / 100 else null
@@ -55,7 +56,7 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
         remaining * settings.rangeCoefficientKmPerAh
     } else null
     // 有足够真实骑行样本后优先显示动态续航，刚连接或数据不足时继续沿用固定系数。
-    val range = state.rangeEstimate.dynamicRangeKm?.takeIf { it.isFinite() && it >= 0 } ?: coefficientRange
+    val range = if (state.connection.stale) null else state.rangeEstimate.dynamicRangeKm?.takeIf { it.isFinite() && it >= 0 } ?: coefficientRange
     val metricMap = dashboardMetricMap(state, deltaItem)
     val selectedCards = settings.dashboardMetricKeys.mapNotNull(metricMap::get).take(9)
     val cards = if (selectedCards.isNotEmpty()) selectedCards else listOfNotNull(
@@ -111,7 +112,7 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
                         gaugeMode = settings.gaugeMode,
                         speedGaugeMaxKmh = settings.speedGaugeMaxKmh,
                         capacityText = capacityText,
-                        connected = state.connection.connected,
+                        connected = state.connection.connected && !state.connection.stale,
                         modifier = Modifier.width(gaugeWidth).height(gaugeWidth * 0.75f),
                     )
                 }
@@ -210,7 +211,7 @@ fun DashboardScreen(state: AppRuntimeState, landscape: Boolean, modifier: Modifi
                         gaugeMode = settings.gaugeMode,
                         speedGaugeMaxKmh = settings.speedGaugeMaxKmh,
                         capacityText = capacityText,
-                        connected = state.connection.connected,
+                        connected = state.connection.connected && !state.connection.stale,
                         modifier = Modifier.width(gaugeWidth).height(gaugeHeight),
                     )
                 }
@@ -358,13 +359,15 @@ private fun dashboardMetricMap(state: AppRuntimeState, deltaItem: MetricItem): M
         "controllerGear" to MetricItem("当前档位", controller.gearText.ifBlank { "--" }, "", Amber, "G", R.drawable.metric_gear),
         "controllerDirection" to MetricItem("行驶方向", controller.directionText.ifBlank { "--" }, "", Blue, "D", R.drawable.metric_direction),
     )
-    return values + mapOf(
+    return (values + mapOf(
         "voltage" to values.getValue("batteryVoltage"),
         "current" to values.getValue("batteryCurrent"),
         "power" to values.getValue("batteryPower"),
         "delta" to values.getValue("cellDelta"),
         "temperature" to values.getValue("batteryTemperature"),
-    )
+    )).mapValues { (key, item) ->
+        item.copy(stale = if (key.startsWith("controller")) state.controllerConnection.stale else state.connection.stale)
+    }
 }
 
 private fun controllerMetric(

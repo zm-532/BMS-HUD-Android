@@ -1,5 +1,7 @@
 package com.bmshud.app.ui.components
 
+import androidx.compose.ui.draw.alpha
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ data class MetricItem(
     val accent: Color? = null,
     val badgeText: String = "",
     val iconRes: Int? = null,
+    val stale: Boolean = false,
 )
 
 @Composable
@@ -43,7 +46,7 @@ fun MetricCard(
     large: Boolean = false,
 ) {
     HudGlassSurface(
-        modifier = modifier,
+        modifier = modifier.alpha(if (item.stale) 0.42f else 1f),
         shape = MaterialTheme.shapes.small,
     ) {
         if (centered) {

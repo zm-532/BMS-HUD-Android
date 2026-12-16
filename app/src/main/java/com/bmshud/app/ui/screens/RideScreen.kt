@@ -54,7 +54,7 @@ fun RideScreen(
         MetricItem("平均速度", formatValue(ride.averageSpeedKmh, 1), "km/h"),
         MetricItem("最大功率", formatValue(ride.maxPowerW, 0), "W"),
         MetricItem("平均功率", formatValue(ride.averagePowerW, 0), "W"),
-        MetricItem("消耗电量", formatValue(ride.consumedWh, 2), "Wh"),
+        MetricItem(if (ride.energyIncomplete) "耗电（有缺失）" else "消耗电量", formatValue(ride.consumedWh, 2), "Wh"),
     )
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val pageScrollState = rememberScrollState()

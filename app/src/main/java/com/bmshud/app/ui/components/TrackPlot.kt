@@ -26,6 +26,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
@@ -64,6 +67,12 @@ fun TrackPlot(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
+    if (!context.resources.getBoolean(com.bmshud.app.R.bool.has_map_key)) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Text("未配置腾讯地图密钥，仍可使用系统 GPS 记录轨迹")
+        }
+        return
+    }
     val mapViewResult = remember(context) {
         runCatching { MapView(context) }
             .onFailure { Log.e(TRACK_MAP_TAG, "腾讯地图初始化失败", it) }
@@ -79,7 +88,12 @@ fun TrackPlot(
         }
         return
     }
-    val controller = remember(mapView) { TrackMapController(mapView) }
+    val loadingSlow = remember(mapView) { mutableStateOf(false) }
+    val controller = remember(mapView) { TrackMapController(mapView) { loadingSlow.value = false } }
+    LaunchedEffect(controller) {
+        delay(15_000L)
+        loadingSlow.value = !controller.mapLoaded
+    }
     val mapHost = remember(context, mapView) {
         TouchAwareMapHost(context).also { host ->
             host.addView(
@@ -119,6 +133,11 @@ fun TrackPlot(
             },
             modifier = Modifier.fillMaxSize(),
         )
+        if (loadingSlow.value) {
+            Surface(color = MaterialTheme.colorScheme.hudSolidSurface, modifier = Modifier.align(Alignment.TopCenter)) {
+                Text("底图加载超时，请检查网络或地图授权", modifier = Modifier.padding(8.dp))
+            }
+        }
 
         Surface(
             onClick = {
@@ -166,7 +185,7 @@ private class TouchAwareMapHost(context: Context) : FrameLayout(context) {
     }
 }
 
-private class TrackMapController(private val mapView: MapView) {
+private class TrackMapController(private val mapView: MapView, private val onLoaded: () -> Unit) {
     private var map: TencentMap? = null
     private val lifecycleObserver = LifecycleEventObserver { _, event ->
         when (event) {
@@ -183,7 +202,8 @@ private class TrackMapController(private val mapView: MapView) {
     private var started = false
     private var resumed = false
     private var destroyed = false
-    private var mapLoaded = false
+    var mapLoaded = false
+        private set
     private var userInteracted = false
     private var dataCameraApplied = false
     private var fallbackCameraApplied = false
@@ -584,6 +604,7 @@ private class TrackMapController(private val mapView: MapView) {
         })
         readyMap.setOnMapLoadedCallback {
             mapLoaded = true
+            onLoaded()
             initialCameraRetryCount = 0
             currentMarker?.remove()
             currentMarker = null

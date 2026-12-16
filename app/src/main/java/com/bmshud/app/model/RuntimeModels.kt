@@ -9,6 +9,10 @@ enum class ConnectionPhase {
     WAITING_DATA,
     CONNECTED,
     RECONNECTING,
+    WAITING_DEVICE,
+    PAUSED,
+    SLEEPING,
+    BLOCKED,
     ERROR,
 }
 
@@ -20,7 +24,9 @@ data class ConnectionStatus(
     val connected: Boolean = false,
     val lastDataAt: Long = 0,
     val reconnectAttempt: Int = 0,
-)
+) {
+    val stale: Boolean get() = lastDataAt > 0 && (phase != ConnectionPhase.CONNECTED || System.currentTimeMillis() - lastDataAt > 5_000L)
+}
 
 data class ScannedDevice(
     val address: String,
