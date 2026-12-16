@@ -1,0 +1,93 @@
+name: 骑行版 APK 自动发布
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: ride-release-${{ github.ref }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: ride-release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 运行单元测试
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+
+      - name: 编译正式签名 APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          BMS_HUD_RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          BMS_HUD_RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          TENCENT_MAP_KEY: ${{ secrets.TENCENT_MAP_KEY }}
+          TENCENT_LOCATION_KEY: ${{ secrets.TENCENT_LOCATION_KEY }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?缺少 RELEASE_KEYSTORE_BASE64}"
+          : "${BMS_HUD_RELEASE_STORE_PASSWORD:?缺少 RELEASE_STORE_PASSWORD}"
+          : "${TENCENT_MAP_KEY:?缺少 TENCENT_MAP_KEY}"
+          umask 077
+          trap 'rm -f -- bms-hud-release.jks secrets.properties' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > bms-hud-release.jks
+          printf 'TENCENT_MAP_KEY=%s\nTENCENT_LOCATION_KEY=%s\n' \
+            "$TENCENT_MAP_KEY" "${TENCENT_LOCATION_KEY:-$TENCENT_MAP_KEY}" > secrets.properties
+          unset KEYSTORE_BASE64 TENCENT_MAP_KEY TENCENT_LOCATION_KEY
+          ./gradlew --no-daemon :app:assembleRelease
+
+      - name: 核对版本、包名和签名
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=app/build/outputs/apk/release
+          jq -e --arg tag "$GITHUB_REF_NAME" '
+            .applicationId == "com.bmshud.ride" and
+            (.elements | length == 1) and
+            ("v" + .elements[0].versionName == $tag)
+          ' "$output/output-metadata.json" >/dev/null || {
+            echo '::error::标签与骑行版 APK 的版本或包名不符'
+            exit 1
+          }
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          apk="BMS-HUD-Ride-${GITHUB_REF_NAME#v}.apk"
+          cp "$output/app-release.apk" "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs.txt"
+          grep -Fxi 'Signer #1 certificate SHA-256 digest: 6a553eb4015fe194b60af9cb7c2c20169241db7436b4c21991fbdfc1ae55c63c' "$RUNNER_TEMP/certs.txt"
+          sha256sum "$apk" > "$apk.sha256"
+          echo "APK=$apk" >> "$GITHUB_ENV"
+
+      - name: 上传 APK 和校验文件并公开发布
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then
+              echo '::error::版本已发布，请使用新版本号和标签'
+              exit 1
+            fi
+            gh release upload "$tag" "$APK" "$APK.sha256" --clobber
+            gh release edit "$tag" --draft=false --latest
+          else
+            gh release create "$tag" "$APK" "$APK.sha256" --verify-tag --latest \
+              --title "BMS-HUD 骑行版 $tag" --notes "Android 安装包请下载 $APK。"
+          fi
